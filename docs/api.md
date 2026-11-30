@@ -303,11 +303,12 @@ The `202` envelope has `taskType: "tft_suite"` and a `Location` at the unchanged
 `result.cases[case_id] = {"status":"done", "analysis":{...}}` or a per-case
 `{"status":"error", "error":{"code":"artifact_error"|"missing_analysis", ...}}`.
 An evidence-less case or missing/empty case output does not discard other
-diagnoses. With zero cases, `result.cases` is empty and
-`result.suite_fallback` contains the analysis. Each analysis retains
-`explanation`, `solution`, `no_issue_found`, and `snippets`. Case `snippets` contain
-only own-artifact evidence, never shared or sibling artifacts. Shared evidence is stored
-once in `result.shared_snippets`, an index from `source_file` to a
+diagnoses. A misplaced suite diagnosis is returned for correction.
+
+With zero cases, `result.cases` is empty and `result.suite_fallback` contains the analysis.
+Each analysis retains `explanation`, `solution`, `no_issue_found`, and `snippets`.
+Case `snippets` contain only own-artifact evidence, never shared or sibling artifacts.
+Shared evidence is stored once in `result.shared_snippets`, an index from `source_file` to a
 list of distinct snippet variants. Each analysis has `shared_snippet_refs`, a
 list of keys into that index; each reference includes every snippet from that
 file, with its own `line_number`. The application supplies all shared files with evidence, not only

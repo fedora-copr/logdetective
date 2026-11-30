@@ -60,7 +60,7 @@ def _collect_suite_evidence(
     return evidence
 
 
-def _validate_suite_ids(eligible_ids: set[str]):
+def _validate_suite_answer(eligible_ids: set[str], *, has_cases: bool):
     """Attach validation to the run-local final answer before it can complete the agent."""
     async def validate(context: RunContext) -> None:
         # Run before the tool handler, not in an emitter callback: BeeAI wraps
@@ -69,6 +69,18 @@ def _validate_suite_ids(eligible_ids: set[str]):
             answer = TestingFarmAgentOutput.model_validate(context.run_params["input"])
         except ValidationError as exc:
             raise ToolInputValidationError("Invalid final answer format", cause=exc) from exc
+        fallback = answer.suite_fallback
+        if not has_cases:
+            if answer.cases or fallback is None or not (fallback.explanation or "").strip():
+                raise ToolInputValidationError(
+                    "Leave cases empty and provide suite_fallback with a nonblank explanation."
+                )
+            return
+        if fallback is not None:
+            raise ToolInputValidationError(
+                f"Put diagnoses in cases using eligible case IDs {sorted(eligible_ids)}; "
+                "omit suite_fallback or set it to null."
+            )
         ids = [case.case_id for case in answer.cases]
         if len(ids) != len(set(ids)) or not eligible_ids.issuperset(ids):
             raise ToolInputValidationError(
@@ -104,7 +116,7 @@ async def _run_suite_attempt(
     agent = RequirementAgent(
         llm=chat_model, memory=UnconstrainedMemory(),
         name="testing-farm-suite-agent",
-        middlewares=[_validate_suite_ids(eligible_case_ids)],
+        middlewares=[_validate_suite_answer(eligible_case_ids, has_cases=bool(request.cases))],
         instructions=PROMPT_CONFIG.testing_farm_system_prompt,
         role=SERVER_CONFIG.inference.system_role,
         tools=setup.tools, requirements=setup.requirements,
@@ -114,11 +126,6 @@ async def _run_suite_attempt(
         {tool.name for tool in setup.tools}, set(artifacts), eligible_case_ids,
     )
     output = await run_agent(agent, prompt, TestingFarmAgentOutput, attempt=attempt)
-    fallback = output.suite_fallback
-    if request.cases and fallback is not None:
-        raise ValueError("Agent returned an unexpected suite fallback")
-    if not request.cases and (fallback is None or not (fallback.explanation or "").strip()):
-        raise ValueError("Agent returned no suite fallback")
     return output, _collect_suite_evidence(evidence, setup.extractors)
 
 
