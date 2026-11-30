@@ -107,6 +107,9 @@ The agent receives context for all submitted cases, but its `cases` list may
 contain diagnoses only for eligible case IDs. Each diagnosis identifies the
 case by `case_id` and gives an explanation, an optional solution, and the same
 `no_issue_found` flag as the build agent.
+The final-answer tool rejects duplicate or ineligible IDs and asks for a corrected
+answer using the eligible IDs. Correction uses the existing BeeAI limits and
+deadline, without fetching artifacts or extracting baseline evidence again.
 
 The [public API result](api.md#completed-testing-farm-analysis) reports an
 outcome for each submitted case, keyed by ID. A case with no usable evidence

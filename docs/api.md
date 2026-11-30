@@ -324,7 +324,9 @@ or select the attached evidence. The authentic extracted snippets allow independ
 verification but do not guarantee the explanation's accuracy. No structured
 citation list is requested; unsolicited citation fields are ignored. Request-side
 check/subresult `artifact_refs` remain validated.
-Duplicate/unknown agent IDs fail the whole task; inference failure,
+Duplicate or ineligible agent IDs trigger correction within the same conversation and deadline.
+If the agent exhausts its retry budget, the task fails with `analysis_error`
+rather than publishing an invalid mapping. Inference failure,
 timeout, and cancellation also remain task-level outcomes. Partial results are
 never visible before completion. TFT request statistics are at `/metrics/analyze-tft/`.
 
