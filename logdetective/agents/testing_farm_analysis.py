@@ -3,6 +3,11 @@
 from itertools import chain
 
 from beeai_framework.agents.requirement import RequirementAgent
+from beeai_framework.agents.requirement.events import RequirementAgentStartEvent
+from beeai_framework.context import RunContext
+from beeai_framework.emitter import EmitterOptions, EventMeta
+from beeai_framework.tools.errors import ToolInputValidationError
+from pydantic import ValidationError
 from beeai_framework.backend import ChatModel
 from beeai_framework.memory import UnconstrainedMemory
 from beeai_framework.cache import UnconstrainedCache
@@ -55,6 +60,30 @@ def _collect_suite_evidence(
     return evidence
 
 
+def _validate_suite_ids(eligible_ids: set[str]):
+    """Attach validation to the run-local final answer before it can complete the agent."""
+    async def validate(context: RunContext) -> None:
+        # Run before the tool handler, not in an emitter callback: BeeAI wraps
+        # callback exceptions, which would hide the recoverable validation error.
+        try:
+            answer = TestingFarmAgentOutput.model_validate(context.run_params["input"])
+        except ValidationError as exc:
+            raise ToolInputValidationError("Invalid final answer format", cause=exc) from exc
+        ids = [case.case_id for case in answer.cases]
+        if len(ids) != len(set(ids)) or not eligible_ids.issuperset(ids):
+            raise ToolInputValidationError(
+                f"Use only these eligible case IDs, at most once each: {sorted(eligible_ids)}"
+            )
+
+    async def attach(event: RequirementAgentStartEvent, _meta: EventMeta) -> None:
+        event.request.final_answer.middlewares.append(validate)
+
+    async def watch_agent(context: RunContext) -> None:
+        context.emitter.on("start", attach, EmitterOptions(once=True))
+
+    return watch_agent
+
+
 async def _run_suite_attempt(
     artifacts: dict[str, str], chat_model: ChatModel,
     request: TestingFarmSuiteRequest, evidence: dict[str, Snippet],
@@ -75,6 +104,7 @@ async def _run_suite_attempt(
     agent = RequirementAgent(
         llm=chat_model, memory=UnconstrainedMemory(),
         name="testing-farm-suite-agent",
+        middlewares=[_validate_suite_ids(eligible_case_ids)],
         instructions=PROMPT_CONFIG.testing_farm_system_prompt,
         role=SERVER_CONFIG.inference.system_role,
         tools=setup.tools, requirements=setup.requirements,
@@ -84,9 +114,6 @@ async def _run_suite_attempt(
         {tool.name for tool in setup.tools}, set(artifacts), eligible_case_ids,
     )
     output = await run_agent(agent, prompt, TestingFarmAgentOutput, attempt=attempt)
-    ids = [case.case_id for case in output.cases]
-    if len(ids) != len(set(ids)) or set(ids) - eligible_case_ids:
-        raise ValueError("Agent returned duplicate or ineligible case IDs")
     fallback = output.suite_fallback
     if request.cases and fallback is not None:
         raise ValueError("Agent returned an unexpected suite fallback")
