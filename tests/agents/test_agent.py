@@ -273,7 +273,7 @@ async def test_provider_final_answer_limit(monkeypatch, schema, answer, reason, 
     }]))
     monkeypatch.setattr("beeai_framework.adapters.litellm.chat.acompletion", completion)
     model = get_chat_model(InferenceConfig(
-        model="openai:gpt-4o", provider_settings={"api_key": "unused"},
+        model="openai:gpt-4o", provider_settings={"api_key": "unused", "num_retries": 2},
     ))
     agent = RequirementAgent(llm=model, tools=[ThinkTool()])
     async with analysis_attempt(asyncio.get_running_loop().time() + 30) as attempt:
@@ -284,3 +284,13 @@ async def test_provider_final_answer_limit(monkeypatch, schema, answer, reason, 
             result = await run_agent(agent, "Analyze the failure", schema, attempt=attempt)
             assert result == schema.model_validate(answer)
     completion.assert_awaited_once()
+    assert completion.await_args.kwargs["num_retries"] == 2
+
+
+@pytest.mark.parametrize("options, expected", [({}, False), ({"allow_parallel_tool_calls": True}, True)])
+def test_parallel_tool_call_configuration(options, expected):
+    """The shared model factory passes the configured opt-in to BeeAI itself."""
+    model = get_chat_model(InferenceConfig(
+        model="openai:gpt-4o", provider_settings={"api_key": "unused"}, **options,
+    ))
+    assert model.allow_parallel_tool_calls is expected
