@@ -584,11 +584,12 @@ class InferenceConfig(BaseModel):  # pylint: disable=too-many-instance-attribute
     model: str = "openai:default-model"
     temperature: NonNegativeFloat = DEFAULT_TEMPERATURE
     system_role: str = SYSTEM_ROLE_DEFAULT
+    allow_parallel_tool_calls: bool = False
     total_max_retries: int = 10
     max_retries_per_step: int = 3
     # Provider-specific settings passed to the beeai backend via the settings dict.
     # Keys are beeai internal setting names (e.g. api_key, base_url, vertex_project, ...).
-    provider_settings: dict[str, str] = {}
+    provider_settings: dict[str, Any] = {}
     # Retry settings for transient LLM API errors (timeouts, rate limits).
     # Uses exponential backoff (with jitter). Set retry_max_tries to 1 to disable.
     retry_max_tries: int = 3

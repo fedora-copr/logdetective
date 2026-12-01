@@ -31,6 +31,7 @@ async def test_loading_config():
     assert config.inference.provider_settings == {
         "api_key": "api-key-placeholder",
         "base_url": "http://inference-server:8000/v1",
+        "num_retries": 3,
     }
 
 

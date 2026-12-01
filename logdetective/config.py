@@ -87,6 +87,7 @@ def get_chat_model(inference_config: InferenceConfig) -> ChatModel:
             max_tokens=inference_config.max_tokens,
         ),
         tool_choice_support={"auto"},
+        allow_parallel_tool_calls=inference_config.allow_parallel_tool_calls,
         settings={
             **inference_config.provider_settings,
             "timeout": inference_config.api_timeout,

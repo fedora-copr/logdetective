@@ -10,6 +10,8 @@ Both workflows reject a final answer when the provider reports an output-token
 limit, even if the partial answer can be parsed. This is a task error, not a
 successful build diagnosis or a set of missing suite cases.
 
+Set `inference.allow_parallel_tool_calls: true` to allow multiple tool calls in one model turn (default: false).
+
 ## Prompts
 
 Jinja templates for system prompts and first messages sent to agents are placed in
