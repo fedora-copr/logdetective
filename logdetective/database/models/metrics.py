@@ -40,6 +40,7 @@ class EndpointType(enum.Enum):
     ANALYZE_GITLAB_JOB = "analyze_gitlab_job"
     ANALYZE_KOJI_TASK = "analyze_koji_task"
     ANALYZE_TFT = "analyze_tft"
+    RESOLVE_GITLAB_THREADS = "resolve_gitlab_threads"
 
 
 class TimePeriod(enum.Enum):
