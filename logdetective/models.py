@@ -554,6 +554,7 @@ class TaskType(str, enum.Enum):
     KOJI = "koji"
     GITLAB = "gitlab"
     TFT_SUITE = "tft_suite"
+    RESOLVE_GITLAB_THREADS = "resolve_gitlab_threads"
 
 
 class TaskError(BaseModel):
