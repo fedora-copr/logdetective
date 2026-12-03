@@ -130,6 +130,7 @@ def test_task_enum_values_are_lowercase_and_match_database_labels() -> None:
         "koji",
         "gitlab",
         "tft_suite",
+        "resolve_gitlab_threads"
     ]
     assert TaskAnalysis.__table__.c.state.type.enums == [
         state.value for state in AnalysisState
