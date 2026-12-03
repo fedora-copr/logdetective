@@ -284,21 +284,15 @@ def construct_build_metadata(log_url: str) -> BuildMetadata:
     return BuildMetadata(commentary=build_commentary)
 
 
-# pylint: disable=too-many-locals,too-many-arguments,too-many-positional-arguments,too-many-return-statements
-async def process_gitlab_job_event(
-    gitlab_cfg: GitLabInstanceConfig,
+async def check_gitlab_event(
     gitlab_connection: gitlab.Gitlab,
-    http_session: aiohttp.ClientSession,
     forge: Forge,
     job_hook: JobHook,
-    chat_model: ChatModel,
-    api_token_name: str | None = None,
-    metrics_id: int | None = None,
-    *, timeout: asyncio.Timeout,
-) -> APIResponse | None:
-    """Handle a job event and publish eligible analyses before returning."""
-    deadline = timeout.when()
-    assert deadline is not None
+    deadline: float,
+) -> tuple[gitlab.v4.objects.Project, gitlab.v4.objects.ProjectJob] | None:
+    """Check if gitlab job event is eligible for posting an analysis or resolving threads.
+    Return tuple of job and project references if yes, None if no.
+    """
     check_deadline(deadline)
     LOG.debug("Received webhook message from %s:\n%s", forge.value, job_hook)
 
@@ -335,7 +329,6 @@ async def process_gitlab_job_event(
     job.project_id = job_hook.project_id
     job.project_url = project.web_url
     job.mr_iid = int(mr_number_match.group(1))
-    job_ctx = create_job_context(job)
 
     # Check if this is a resubmission of an existing, completed job.
     # If it is, we'll exit out here and not waste time retrieving the logs,
@@ -350,6 +343,55 @@ async def process_gitlab_job_event(
         LOG.info("Resubmission of an existing build. Skipping.")
         return
 
+    return project, job
+
+
+async def analyze_gitlab_build_job(
+    log_url: str,
+    preprocessed_log: str,
+    job: gitlab.v4.objects.ProjectJob,
+    chat_model: ChatModel,
+    deadline: float,
+) -> APIResponse | None:
+    """Analyze the chosen log file and retrieve the response."""
+    check_deadline(deadline)
+    log_name = "job-trace.log" if log_url.endswith("/trace") else PurePath(log_url).name
+    log_text = await run_blocking(sanitize_artifact, preprocessed_log)
+    build_metadata = construct_build_metadata(log_url)
+
+    try:
+        return await analyze_artifacts(
+            artifacts={log_name: log_text},
+            chat_model=chat_model,
+            build_metadata=build_metadata,
+            deadline=deadline,
+        )
+    except LogDetectiveInferenceError as exc:
+        LOG.error("%s during %s: %s", type(exc).__name__, create_job_context(job), exc)
+        return
+
+
+# pylint: disable=too-many-arguments, too-many-positional-arguments
+async def process_gitlab_job_event(
+    gitlab_cfg: GitLabInstanceConfig,
+    gitlab_connection: gitlab.Gitlab,
+    http_session: aiohttp.ClientSession,
+    forge: Forge,
+    job_hook: JobHook,
+    chat_model: ChatModel,
+    api_token_name: str | None = None,
+    metrics_id: int | None = None,
+    *, timeout: asyncio.Timeout,
+) -> APIResponse | None:
+    """Handle a job event and publish eligible analyses before returning."""
+    deadline = timeout.when()
+    assert deadline is not None
+
+    eligibility_check = await check_gitlab_event(gitlab_connection, forge, job_hook, deadline)
+    if not eligibility_check:
+        return
+    project, job = eligibility_check
+
     check_deadline(deadline)
     LOG.debug("Retrieving log artifacts")
     # Retrieve the build logs from the merge request artifacts and preprocess them
@@ -362,7 +404,7 @@ async def process_gitlab_job_event(
         LogDetectiveConnectionError,
         LogDetectiveArtifactsMissingError,
     ) as ex:
-        LOG.error("Could not retrieve logs in %s: %s", job_ctx, ex)
+        LOG.error("Could not retrieve logs in %s: %s", create_job_context(job), ex)
         return
 
     check_deadline(deadline)
@@ -372,20 +414,14 @@ async def process_gitlab_job_event(
             api_token_name=api_token_name,
         )
 
-    check_deadline(deadline)
-    log_name = "job-trace.log" if log_url.endswith("/trace") else PurePath(log_url).name
-    log_text = await run_blocking(sanitize_artifact, preprocessed_log)
-    build_metadata = construct_build_metadata(log_url)
-
-    try:
-        response = await analyze_artifacts(
-            artifacts={log_name: log_text},
-            chat_model=chat_model,
-            build_metadata=build_metadata,
-            deadline=deadline,
-        )
-    except LogDetectiveInferenceError as exc:
-        LOG.error("%s during %s: %s", type(exc).__name__, job_ctx, exc)
+    response = await analyze_gitlab_build_job(
+        log_url,
+        preprocessed_log,
+        job,
+        chat_model,
+        deadline,
+    )
+    if not response:
         return
 
     # Do not charge GitLab comment publication or its metrics to analysis.
