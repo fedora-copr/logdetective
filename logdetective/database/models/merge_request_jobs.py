@@ -146,6 +146,30 @@ class GitlabMergeRequestJobs(Base):
             return mr
 
     @classmethod
+    async def get_discussions_for_mr(
+        cls,
+        forge: Forge,
+        project_id: int,
+        mr_iid: int,
+        created_before: datetime.datetime,
+    ) -> list[str]:
+        """Return discussion IDs recorded at or before the timezone-aware cutoff."""
+        query = (
+            select(Comments.comment_id)
+            .select_from(cls)
+            .join(cls.comment)
+            .where(
+                cls.forge == forge,
+                cls.project_id == project_id,
+                cls.mr_iid == mr_iid,
+                Comments.created_at <= created_before,
+            )
+        )
+        async with transaction(commit=False) as session:
+            result = await session.execute(query)
+            return list(result.scalars().all())
+
+    @classmethod
     async def get_or_create(
         cls,
         forge: Forge,
