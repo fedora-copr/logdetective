@@ -5,7 +5,7 @@ import threading
 import time
 from contextlib import AsyncExitStack
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -14,8 +14,9 @@ from beeai_framework.emitter import Emitter
 
 from logdetective import task_execution
 from logdetective.agents.common import analysis_attempt, run_agent
+from logdetective.database.models import Forge
 from logdetective.database.models.tasks import TaskAnalysis, TaskType
-from logdetective.models import APIResponse, KojiTaskMetadata
+from logdetective.models import APIResponse, GitLabInstanceConfig, JobHook, KojiTaskMetadata
 from logdetective.task_execution import TaskOutcome, run_task
 from logdetective.utils import SSRFProtectedConnector, run_blocking
 
@@ -214,6 +215,53 @@ async def test_run_task_completes_gitlab_without_result(monkeypatch):
     await run_task(str(uuid4()), 43)
 
     complete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_task_dispatches_gitlab_resolver_and_closes_client(monkeypatch):
+    """Resolution uses the shared lifecycle and closes GitLab before completion."""
+    task_id = uuid4()
+    forge = Forge.gitlab_com
+    job_hook = JobHook(
+        object_kind="build", build_id=101, pipeline_id=202, build_name="build_rpm",
+        build_status="success", project_id=42,
+    )
+    task = _task(TaskType.RESOLVE_GITLAB_THREADS)
+    task.input_payload = {"forge": forge.value, "job_hook": job_hook.model_dump(mode="json")}
+    monkeypatch.setattr(TaskAnalysis, "mark_started", AsyncMock(return_value=task))
+    monkeypatch.setitem(
+        task_execution.SERVER_CONFIG.gitlab.instances,
+        forge.value,
+        GitLabInstanceConfig(name="gitlab.com"),
+    )
+    connection = Mock()
+    monkeypatch.setattr(task_execution, "Gitlab", Mock(return_value=connection))
+    resolve_threads = AsyncMock()
+    monkeypatch.setattr(task_execution, "resolve_prior_log_detective_threads", resolve_threads)
+    get_chat_model = Mock()
+    monkeypatch.setattr(task_execution, "get_chat_model", get_chat_model)
+    artifact_session = Mock()
+    monkeypatch.setattr(task_execution.aiohttp, "ClientSession", artifact_session)
+
+    async def complete(**_kwargs):
+        connection.session.close.assert_called_once_with()
+        return True
+
+    complete_task = AsyncMock(side_effect=complete)
+    monkeypatch.setattr(TaskAnalysis, "complete_without_result", complete_task)
+
+    await run_task(str(task_id), 43)
+
+    resolve_threads.assert_awaited_once()
+    actual_connection, actual_forge, actual_hook, timeout = resolve_threads.await_args.args
+    assert (actual_connection, actual_forge, actual_hook) == (connection, forge, job_hook)
+    assert isinstance(timeout, asyncio.Timeout)
+    get_chat_model.assert_not_called()
+    artifact_session.assert_not_called()
+    complete_task.assert_awaited_once_with(
+        task_id=task_id, job_id=43, generation=task.generation,
+        retention_days=task_execution.SERVER_CONFIG.task_queue.retention_days,
+    )
 
 
 @pytest.mark.asyncio

@@ -351,8 +351,8 @@ class JobHook(BaseModel):
     # 'build_centos_stream_rpm' jobs.
     build_name: str = Field(pattern=r"^build.*rpm$")
 
-    # A string representing the job status. We only care about 'failed' jobs.
-    build_status: str = Field(pattern=r"^failed$")
+    # Failed jobs are analyzed, successful jobs resolve prior comments.
+    build_status: str = Field(pattern=r"^(?:failed|success)$")
 
     # The kind of webhook message. We are only interested in 'build' messages
     # which represents job tasks in a pipeline.
