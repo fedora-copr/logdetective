@@ -10,8 +10,9 @@ them to a language model for failure explanation and solution suggestions.
 
 The system has a **FastAPI API tier** and a separate **Procrastinate worker
 tier**. It exposes an asynchronous REST API for log analysis, integrates with
-GitLab (webhook-driven merge request comments on failed builds), and retrieves
-RPM build tasks from Koji. Durable application state, Procrastinate jobs, and
+GitLab (webhook-driven merge request comments on failed builds and resolution
+of such comments on success build), and retrieves RPM build tasks from Koji.
+Durable application state, Procrastinate jobs, and
 operational metrics are stored in PostgreSQL. Metrics include request counts and
 average response time, analysis completion time, and response length, grouped
 by hour, day, or month.
@@ -89,6 +90,7 @@ and trajectory logging (GlobalTrajectoryMiddleware) for monitoring.
 | openshift_route_config | OpenShift Route definitions controlling TLS termination policy and external access to the service | high |
 | build_log_content | RPM build logs submitted by users or fetched from URLs; may contain paths, hostnames, package names, email addresses, GPG fingerprints, RSA keys, and public key identifiers (the latter are sanitized before LLM submission but present in raw logs) | medium |
 | llm_analysis_responses | AI-generated explanations posted as GitLab MR comments and stored in database | medium |
+| gitlab_discussion_state | Resolution status of Log Detective discussions on GitLab merge requests | medium |
 | service_availability | Ability for legitimate users to submit and complete analysis; depends on PostgreSQL, the Procrastinate worker pool, and inference capacity | high |
 | metrics_data | Aggregated request volume, response and analysis timing, response length, endpoint usage, and named-token attribution stored in PostgreSQL and exposed through the metrics API | medium |
 | database_records | Durable task inputs and results, Procrastinate jobs, metrics, MR job records, and annotated builds | medium |
@@ -101,7 +103,7 @@ and trajectory logging (GlobalTrajectoryMiddleware) for monitoring.
 | POST /analyze/tft | Validates one tmt suite and unique case IDs, then atomically admits a `tft_suite` task; the worker fetches byte-bounded logs and runs one suite agent | remote unauth/auth peer → API process → PostgreSQL → worker | build_log_content, llm_analysis_responses, database_records |
 | POST /analyze/rpmbuild/koji | Atomically admits Koji analysis from JSON `kojiInstance` and `taskId`; `X-Koji-Token` is required only when the instance token list is non-empty | remote unauth/auth peer → API process → PostgreSQL | database_records, koji_auth_tokens |
 | GET, DELETE /tasks/{task_id} | Reads or cancels the caller-owned operation using an opaque UUID; does not expose the internal Procrastinate job ID | remote unauth/auth peer → API process → PostgreSQL | llm_analysis_responses, database_records |
-| POST /webhook/gitlab/job_events | Available when GitLab is configured; requires `X-Gitlab-Instance` and checks `X-Gitlab-Token` when that instance has webhook secrets. Durably admits a valid webhook before returning 204; the worker later downloads logs and posts comments | remote unauth/auth peer → API process → PostgreSQL → worker | build_log_content, llm_analysis_responses, database_records, gitlab_api_tokens |
+| POST /webhook/gitlab/job_events | Requires `X-Gitlab-Instance` and checks `X-Gitlab-Token` when that instance has webhook secrets. The validated webhook status selects failed-build analysis or thread resolution. The worker posts analysis comments or resolves recorded Log Detective discussions on the same merge request | remote unauth/auth peer → API process → PostgreSQL → worker → GitLab | build_log_content, llm_analysis_responses, database_records, gitlab_api_tokens, gitlab_discussion_state |
 | GET /metrics/{route}/ | Metrics endpoint returning request count, average response time, average time from receipt to completion (including queue wait), and average analysis response length in a columnar response. Callers supply `start_time`, optional exclusive `end_time`, `time_period` (`hour`, `day`, or `month`), and an optional non-secret `api_token_name` filter. The endpoint is subject to global bearer authentication like other application routes, but filtering is not scoped to the authenticated token name | remote unauth/auth peer → application process | metrics_data, database_records |
 | GET /version | Returns application version string; subject to global bearer auth when a token file is configured, unauthenticated when unset | remote unauth/auth peer → application process | — |
 | user-supplied log URLs | URLs in `/analyze` and `/analyze/tft` payloads fetched by a worker; use the configured SSRF-protected resolver and connector (including IP literals and redirects) when `general.block_localhost_urls` is enabled | worker process → remote server (SSRF boundary) | build_log_content |
