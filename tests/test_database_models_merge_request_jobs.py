@@ -1,3 +1,5 @@
+import datetime
+
 import pytest
 
 from sqlalchemy.exc import IntegrityError
@@ -132,3 +134,46 @@ async def test_create_and_get_Comments():
             job_id=30000000000,
             comment_id="7893",
         )
+
+
+@pytest.mark.asyncio
+async def test_get_discussions_for_mr() -> None:
+    """Scope discussion IDs to one merge request and apply an inclusive cutoff."""
+    first_recorded_at = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+    second_recorded_at = first_recorded_at + datetime.timedelta(minutes=1)
+    forge = Forge.gitlab_com
+    discussions = [
+        (forge, 123, 456, "first", first_recorded_at),
+        (forge, 123, 456, "second", second_recorded_at),
+        (Forge.gitlab_cee_redhat_com, 123, 456, "other-forge", first_recorded_at),
+        (forge, 124, 456, "other-project", first_recorded_at),
+        (forge, 123, 457, "other-mr", first_recorded_at),
+    ]
+    async with DatabaseFactory().make_new_db() as session_factory:
+        async with session_factory.begin() as session:
+            for job_id, discussion in enumerate(discussions, start=1):
+                row_forge, project_id, mr_iid, discussion_id, recorded_at = discussion
+                session.add(
+                    Comments(
+                        forge=row_forge,
+                        comment_id=discussion_id,
+                        created_at=recorded_at,
+                        merge_request_job=GitlabMergeRequestJobs(
+                            forge=row_forge,
+                            project_id=project_id,
+                            mr_iid=mr_iid,
+                            job_id=job_id,
+                        ),
+                    )
+                )
+
+        assert await GitlabMergeRequestJobs.get_discussions_for_mr(
+            forge, 123, 456, first_recorded_at - datetime.timedelta(seconds=1)
+        ) == []
+        assert await GitlabMergeRequestJobs.get_discussions_for_mr(
+            forge, 123, 456, first_recorded_at
+        ) == ["first"]
+        result = await GitlabMergeRequestJobs.get_discussions_for_mr(
+            forge, 123, 456, second_recorded_at + datetime.timedelta(seconds=1)
+        )
+        assert sorted(result) == ["first", "second"]

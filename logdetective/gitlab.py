@@ -1,6 +1,7 @@
 import re
 import asyncio
 import zipfile
+from datetime import datetime
 from io import BufferedRandom, BytesIO
 from pathlib import Path, PurePath
 from tempfile import TemporaryFile
@@ -11,6 +12,7 @@ import gitlab.v4.objects
 import jinja2
 import aiohttp
 from beeai_framework.backend import ChatModel
+from requests.exceptions import RequestException
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -284,21 +286,15 @@ def construct_build_metadata(log_url: str) -> BuildMetadata:
     return BuildMetadata(commentary=build_commentary)
 
 
-# pylint: disable=too-many-locals,too-many-arguments,too-many-positional-arguments,too-many-return-statements
-async def process_gitlab_job_event(
-    gitlab_cfg: GitLabInstanceConfig,
+async def check_gitlab_event(
     gitlab_connection: gitlab.Gitlab,
-    http_session: aiohttp.ClientSession,
     forge: Forge,
     job_hook: JobHook,
-    chat_model: ChatModel,
-    api_token_name: str | None = None,
-    metrics_id: int | None = None,
-    *, timeout: asyncio.Timeout,
-) -> APIResponse | None:
-    """Handle a job event and publish eligible analyses before returning."""
-    deadline = timeout.when()
-    assert deadline is not None
+    deadline: float,
+) -> tuple[gitlab.v4.objects.Project, gitlab.v4.objects.ProjectJob] | None:
+    """Check if gitlab job event is eligible for posting an analysis or resolving threads.
+    Return tuple of job and project references if yes, None if no.
+    """
     check_deadline(deadline)
     LOG.debug("Received webhook message from %s:\n%s", forge.value, job_hook)
 
@@ -307,12 +303,12 @@ async def process_gitlab_job_event(
 
     # check if this project is on the opt-in list for analysis.
     if not is_eligible_package(project.name):
-        LOG.info("Not analysing failed build of unrecognized package %s", project.name)
+        LOG.info("Ignoring GitLab build of unrecognized package %s", project.name)
         return
 
     # Retrieve data about the job from the GitLab API
     job = await run_blocking(project.jobs.get, job_hook.build_id)
-    LOG.info("Processing failed GitLab job %s", job.web_url)
+    LOG.info("Processing (%s) GitLab job %s", job_hook.build_status, job.web_url)
 
     # Retrieve the pipeline that started this job
     pipeline = await run_blocking(project.pipelines.get, job_hook.pipeline_id)
@@ -335,18 +331,63 @@ async def process_gitlab_job_event(
     job.project_id = job_hook.project_id
     job.project_url = project.web_url
     job.mr_iid = int(mr_number_match.group(1))
-    job_ctx = create_job_context(job)
 
-    # Check if this is a resubmission of an existing, completed job.
-    # If it is, we'll exit out here and not waste time retrieving the logs,
-    # running a new analysis or trying to submit a new comment.
+    return project, job
+
+
+async def analyze_gitlab_build_job(
+    log_url: str,
+    preprocessed_log: str,
+    job: gitlab.v4.objects.ProjectJob,
+    chat_model: ChatModel,
+    deadline: float,
+) -> APIResponse | None:
+    """Analyze the chosen log file and retrieve the response."""
+    check_deadline(deadline)
+    log_name = "job-trace.log" if log_url.endswith("/trace") else PurePath(log_url).name
+    log_text = await run_blocking(sanitize_artifact, preprocessed_log)
+    build_metadata = construct_build_metadata(log_url)
+
+    try:
+        return await analyze_artifacts(
+            artifacts={log_name: log_text},
+            chat_model=chat_model,
+            build_metadata=build_metadata,
+            deadline=deadline,
+        )
+    except LogDetectiveInferenceError as exc:
+        LOG.error("%s during %s: %s", type(exc).__name__, create_job_context(job), exc)
+        return
+
+
+# pylint: disable=too-many-arguments, too-many-positional-arguments
+async def process_gitlab_job_event(
+    gitlab_cfg: GitLabInstanceConfig,
+    gitlab_connection: gitlab.Gitlab,
+    http_session: aiohttp.ClientSession,
+    forge: Forge,
+    job_hook: JobHook,
+    chat_model: ChatModel,
+    api_token_name: str | None = None,
+    metrics_id: int | None = None,
+    *, timeout: asyncio.Timeout,
+) -> APIResponse | None:
+    """Analyze an eligible failed job and publish the result."""
+    deadline = timeout.when()
+    assert deadline is not None
+
+    eligibility_check = await check_gitlab_event(gitlab_connection, forge, job_hook, deadline)
+    if not eligibility_check:
+        return
+    project, job = eligibility_check
+
     mr_job_db = await GitlabMergeRequestJobs.get_by_details(
         forge=forge,
         project_id=project.id,
         mr_iid=job.mr_iid,
         job_id=job_hook.build_id,
     )
-    if mr_job_db:
+    if mr_job_db is not None:
         LOG.info("Resubmission of an existing build. Skipping.")
         return
 
@@ -362,7 +403,7 @@ async def process_gitlab_job_event(
         LogDetectiveConnectionError,
         LogDetectiveArtifactsMissingError,
     ) as ex:
-        LOG.error("Could not retrieve logs in %s: %s", job_ctx, ex)
+        LOG.error("Could not retrieve logs in %s: %s", create_job_context(job), ex)
         return
 
     check_deadline(deadline)
@@ -372,20 +413,14 @@ async def process_gitlab_job_event(
             api_token_name=api_token_name,
         )
 
-    check_deadline(deadline)
-    log_name = "job-trace.log" if log_url.endswith("/trace") else PurePath(log_url).name
-    log_text = await run_blocking(sanitize_artifact, preprocessed_log)
-    build_metadata = construct_build_metadata(log_url)
-
-    try:
-        response = await analyze_artifacts(
-            artifacts={log_name: log_text},
-            chat_model=chat_model,
-            build_metadata=build_metadata,
-            deadline=deadline,
-        )
-    except LogDetectiveInferenceError as exc:
-        LOG.error("%s during %s: %s", type(exc).__name__, job_ctx, exc)
+    response = await analyze_gitlab_build_job(
+        log_url,
+        preprocessed_log,
+        job,
+        chat_model,
+        deadline,
+    )
+    if not response:
         return
 
     # Do not charge GitLab comment publication or its metrics to analysis.
@@ -404,6 +439,69 @@ async def process_gitlab_job_event(
     await update_metrics(metrics_id, response)
 
     return response
+
+
+async def resolve_mr_discussion(
+    merge_request: gitlab.v4.objects.ProjectMergeRequest,
+    discussion_id: str,
+    deadline: float | None = None,
+) -> bool:
+    """Resolve a discussion with an open, resolvable note and report whether it changed."""
+    if deadline:
+        check_deadline(deadline)
+    discussion = await run_blocking(merge_request.discussions.get, discussion_id)
+    attrs = discussion.attributes
+    if attrs.get("individual_note"):
+        return False
+    # discussion has to contain at least one 'resolvable' note
+    if all(not n.get("resolvable") or n.get("resolved") for n in attrs.get("notes", [])):
+        return False
+    if deadline:
+        check_deadline(deadline)
+    discussion.resolved = True
+    await run_blocking(discussion.save)
+    return True
+
+
+async def resolve_prior_log_detective_threads(
+    gitlab_connection: gitlab.Gitlab,
+    forge: Forge,
+    job_hook: JobHook,
+    timeout: asyncio.Timeout,
+) -> None:
+    """Resolve recorded discussions using the passing job's creation time as the cutoff."""
+    deadline = timeout.when()
+    assert deadline is not None
+    eligibility = await check_gitlab_event(gitlab_connection, forge, job_hook, deadline)
+    if eligibility is None:
+        return
+    project, job = eligibility
+
+    check_deadline(deadline)
+    cutoff = datetime.fromisoformat(job.created_at)
+    # This will give us discussions started by Log Detective
+    discussion_ids = await GitlabMergeRequestJobs.get_discussions_for_mr(
+        forge, project.id, job.mr_iid, cutoff
+    )
+
+    check_deadline(deadline)
+    merge_request = await run_blocking(project.mergerequests.get, job.mr_iid)
+    for discussion_id in discussion_ids:
+        try:
+            resolved = await resolve_mr_discussion(merge_request, discussion_id, deadline)
+        except (
+            gitlab.exceptions.GitlabGetError,
+            gitlab.exceptions.GitlabUpdateError,
+        ) as exc:
+            if exc.response_code != 404:
+                raise
+            LOG.info(
+                "GitLab discussion %s not found in project %s MR !%s. Skipping.",
+                discussion_id, job.project_name, job.mr_iid,
+            )
+            continue
+        if resolved:
+            LOG.info("Resolved GitLab discussion %s after job %s", discussion_id, job.id)
 
 
 def is_eligible_package(project_name: str):
@@ -579,6 +677,26 @@ async def check_artifacts_file_size(
     return size_check.proceed
 
 
+async def find_newer_passing_rpm_job(
+    project: gitlab.v4.objects.Project,
+    merge_request: gitlab.v4.objects.ProjectMergeRequest,
+    failed_job_created_at: datetime,
+) -> gitlab.v4.objects.ProjectPipelineJob | None:
+    """Find a newer successful RPM job anywhere in the merge request's pipeline history."""
+    pipelines = await run_blocking(merge_request.pipelines.list, iterator=True)
+    while (pipeline := await run_blocking(next, pipelines, None)):
+        pipeline_project = project.manager.get(pipeline.project_id, lazy=True)
+        pipeline_with_jobs = pipeline_project.pipelines.get(pipeline.id, lazy=True)
+        jobs = await run_blocking(
+            pipeline_with_jobs.jobs.list, iterator=True, scope=["success"], include_retried=True,
+        )
+        while (candidate := await run_blocking(next, jobs, None)):
+            if re.fullmatch(r"^build.*rpm$", candidate.name):
+                if datetime.fromisoformat(candidate.created_at) > failed_job_created_at:
+                    return candidate
+    return None
+
+
 async def comment_on_mr(  # pylint: disable=too-many-arguments disable=too-many-positional-arguments
     forge: Forge,
     project: gitlab.v4.objects.Project,
@@ -650,6 +768,19 @@ async def comment_on_mr(  # pylint: disable=too-many-arguments disable=too-many-
         str(discussion.id),
         metrics,
     )
+
+    # If there is already a newer passing build job, resolve the posted comment.
+    try:
+        passing_job = await find_newer_passing_rpm_job(
+            project, merge_request, datetime.fromisoformat(job.created_at),
+        )
+        if passing_job and await resolve_mr_discussion(merge_request, str(discussion.id)):
+            LOG.info("Resolved GitLab discussion %s after job %s", discussion.id, passing_job.id)
+    except (gitlab.exceptions.GitlabError, RequestException):
+        LOG.warning(
+            "Could not check or resolve GitLab discussion %s in project %s MR !%s",
+            discussion.id, project.id, merge_request_iid, exc_info=True,
+        )
 
 
 async def suppress_latest_comment(

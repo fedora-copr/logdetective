@@ -13,7 +13,7 @@ from logdetective.database.models import Forge, EndpointType
 from logdetective.database.models.exceptions import TaskConflictError
 from logdetective.database.models.tasks import TaskAnalysis, TaskType
 from logdetective.models import JobHook
-from logdetective.tasks import analyze_gitlab
+from logdetective.tasks import analyze_gitlab, resolve_gitlab_threads
 
 gitlab_router = APIRouter(prefix="/webhook/gitlab")
 
@@ -61,7 +61,15 @@ async def receive_gitlab_job_event_webhook(
         # (Unauthorized) error.
         return BasicResponse(status_code=401)
 
-    task_id = uuid4()
+    if job_hook.build_status == "success":
+        task_type = TaskType.RESOLVE_GITLAB_THREADS
+        deferrable_task = resolve_gitlab_threads
+        endpoint = EndpointType.RESOLVE_GITLAB_THREADS
+    else:
+        task_type = TaskType.GITLAB
+        deferrable_task = analyze_gitlab
+        endpoint = EndpointType.ANALYZE_GITLAB_JOB
+
     payload = {
         "forge": forge.value,
         "job_hook": job_hook.model_dump(mode="json"),
@@ -69,13 +77,13 @@ async def receive_gitlab_job_event_webhook(
     }
     try:
         await TaskAnalysis.admit(
-            task_id=task_id,
+            task_id=uuid4(),
             owner_token_name=request.state.api_token_name,
-            task_type=TaskType.GITLAB,
+            task_type=task_type,
             input_payload=payload,
             request_size=0,
-            deferrable_task=analyze_gitlab,
-            endpoint=EndpointType.ANALYZE_GITLAB_JOB,
+            deferrable_task=deferrable_task,
+            endpoint=endpoint,
             source_id=f"{forge.value}:{job_hook.build_id}",
         )
     except TaskConflictError:

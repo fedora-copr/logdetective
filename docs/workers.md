@@ -6,7 +6,7 @@ in a worker pod.
 Scale analysis capacity by adding worker pods or by setting `task_queue.concurrency`
 in [server/config.yml](../server/config.yml) to control how many jobs each analysis worker runs in parallel.
 
-Long-running analysis is performed by the `worker` service. The
+The `worker` service runs analysis and GitLab thread resolution. The
 `maintenance-worker` service consumes only reconciliation and expiry jobs with
 one reserved worker slot.
 
@@ -38,6 +38,10 @@ All analysis tasks have a timeout set to `general.analysis_timeout` (default 120
 
 The worker establishes an absolute event-loop deadline after successful `mark_started()`,
 before execution.
+
+GitLab thread resolution shares this deadline and runs without inference.
+During failed-build comment publication, the worker can also resolve the newly
+recorded discussion if a newer passing build already exists for that merge request.
 
 Retrieval, sanitization, setup, extraction, inference, retry
 backoff, and result assembly consume it. Every retry receives fresh agent and
