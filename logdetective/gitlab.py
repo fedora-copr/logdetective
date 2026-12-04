@@ -12,6 +12,7 @@ import gitlab.v4.objects
 import jinja2
 import aiohttp
 from beeai_framework.backend import ChatModel
+from requests.exceptions import RequestException
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -699,6 +700,26 @@ async def check_artifacts_file_size(
     return size_check.proceed
 
 
+async def find_newer_passing_rpm_job(
+    project: gitlab.v4.objects.Project,
+    merge_request: gitlab.v4.objects.ProjectMergeRequest,
+    failed_job_created_at: datetime,
+) -> gitlab.v4.objects.ProjectPipelineJob | None:
+    """Find a newer successful RPM job anywhere in the merge request's pipeline history."""
+    pipelines = await run_blocking(merge_request.pipelines.list, iterator=True)
+    while (pipeline := await run_blocking(next, pipelines, None)):
+        pipeline_project = project.manager.get(pipeline.project_id, lazy=True)
+        pipeline_with_jobs = pipeline_project.pipelines.get(pipeline.id, lazy=True)
+        jobs = await run_blocking(
+            pipeline_with_jobs.jobs.list, iterator=True, scope=["success"], include_retried=True,
+        )
+        while (candidate := await run_blocking(next, jobs, None)):
+            if re.fullmatch(r"^build.*rpm$", candidate.name):
+                if datetime.fromisoformat(candidate.created_at) > failed_job_created_at:
+                    return candidate
+    return None
+
+
 async def comment_on_mr(  # pylint: disable=too-many-arguments disable=too-many-positional-arguments
     forge: Forge,
     project: gitlab.v4.objects.Project,
@@ -770,6 +791,34 @@ async def comment_on_mr(  # pylint: disable=too-many-arguments disable=too-many-
         str(discussion.id),
         metrics,
     )
+
+    # If there is already a newer passing build job, resolve the posted comment.
+    try:
+        async with asyncio.timeout(10):
+            passing_job = await find_newer_passing_rpm_job(
+                project, merge_request, datetime.fromisoformat(job.created_at),
+            )
+        if passing_job:
+            open_discussion = await get_open_mr_discussion(merge_request, str(discussion.id))
+            if open_discussion:
+                discussion.resolved = True
+                await run_blocking(discussion.save)
+                LOG.info(
+                    "Resolved GitLab discussion %s after job %s",
+                    discussion.id,
+                    create_job_context(job)
+                )
+    except (gitlab.exceptions.GitlabError, RequestException):
+        LOG.warning(
+            "Could not check or resolve GitLab discussion %s for job %s",
+            discussion.id, create_job_context(job), exc_info=True,
+        )
+    except TimeoutError:
+        LOG.info(
+            "Timed out looking for a newer passing RPM job for job %s",
+            create_job_context(job),
+        )
+        return
 
 
 async def suppress_latest_comment(
