@@ -1,6 +1,7 @@
 import re
 import asyncio
 import zipfile
+from datetime import datetime
 from io import BufferedRandom, BytesIO
 from pathlib import Path, PurePath
 from tempfile import TemporaryFile
@@ -301,12 +302,12 @@ async def check_gitlab_event(
 
     # check if this project is on the opt-in list for analysis.
     if not is_eligible_package(project.name):
-        LOG.info("Not analysing failed build of unrecognized package %s", project.name)
+        LOG.info("Ignoring GitLab build of unrecognized package %s", project.name)
         return
 
     # Retrieve data about the job from the GitLab API
     job = await run_blocking(project.jobs.get, job_hook.build_id)
-    LOG.info("Processing failed GitLab job %s", job.web_url)
+    LOG.info("Processing (%s) GitLab job %s", job_hook.build_status, job.web_url)
 
     # Retrieve the pipeline that started this job
     pipeline = await run_blocking(project.pipelines.get, job_hook.pipeline_id)
@@ -329,19 +330,6 @@ async def check_gitlab_event(
     job.project_id = job_hook.project_id
     job.project_url = project.web_url
     job.mr_iid = int(mr_number_match.group(1))
-
-    # Check if this is a resubmission of an existing, completed job.
-    # If it is, we'll exit out here and not waste time retrieving the logs,
-    # running a new analysis or trying to submit a new comment.
-    mr_job_db = await GitlabMergeRequestJobs.get_by_details(
-        forge=forge,
-        project_id=project.id,
-        mr_iid=job.mr_iid,
-        job_id=job_hook.build_id,
-    )
-    if mr_job_db:
-        LOG.info("Resubmission of an existing build. Skipping.")
-        return
 
     return project, job
 
@@ -383,7 +371,7 @@ async def process_gitlab_job_event(
     metrics_id: int | None = None,
     *, timeout: asyncio.Timeout,
 ) -> APIResponse | None:
-    """Handle a job event and publish eligible analyses before returning."""
+    """Analyze an eligible failed job and publish the result."""
     deadline = timeout.when()
     assert deadline is not None
 
@@ -391,6 +379,16 @@ async def process_gitlab_job_event(
     if not eligibility_check:
         return
     project, job = eligibility_check
+
+    mr_job_db = await GitlabMergeRequestJobs.get_by_details(
+        forge=forge,
+        project_id=project.id,
+        mr_iid=job.mr_iid,
+        job_id=job_hook.build_id,
+    )
+    if mr_job_db:
+        LOG.info("Resubmission of an existing build. Skipping.")
+        return
 
     check_deadline(deadline)
     LOG.debug("Retrieving log artifacts")
@@ -440,6 +438,92 @@ async def process_gitlab_job_event(
     await update_metrics(metrics_id, response)
 
     return response
+
+
+async def get_open_mr_discussion(
+    merge_request: gitlab.v4.objects.ProjectMergeRequest,
+    discussion_id: str,
+) -> gitlab.v4.objects.ProjectMergeRequestDiscussion | None:
+    """Fetch a discussion if it has an open, resolvable note."""
+    discussion = await run_blocking(merge_request.discussions.get, discussion_id)
+    attrs = discussion.attributes
+    if attrs.get("individual_note"):
+        return None
+    # discussion has to contain at least one 'resolvable' note
+    if all(not n.get("resolvable") or n.get("resolved") for n in attrs.get("notes", [])):
+        return None
+    return discussion
+
+
+async def resolve_prior_log_detective_threads(
+    gitlab_connection: gitlab.Gitlab,
+    forge: Forge,
+    job_hook: JobHook,
+    timeout: asyncio.Timeout,
+) -> None:
+    """Resolve discussions for failed jobs created before the passing job."""
+    deadline = timeout.when()
+    assert deadline is not None
+    eligibility = await check_gitlab_event(gitlab_connection, forge, job_hook, deadline)
+    if eligibility is None:
+        return
+    project, job = eligibility
+
+    check_deadline(deadline)
+    passing_job_created_at = datetime.fromisoformat(job.created_at)
+    discussion_jobs = await GitlabMergeRequestJobs.get_discussions_for_mr(
+        forge, project.id, job.mr_iid
+    )
+    if not discussion_jobs:
+        return
+
+    check_deadline(deadline)
+    merge_request = await run_blocking(project.mergerequests.get, job.mr_iid)
+    for discussion_id, failed_job_id in discussion_jobs:
+        try:
+            check_deadline(deadline)
+            discussion = await get_open_mr_discussion(merge_request, discussion_id)
+            if discussion is None:
+                continue
+            failed_job_created_at = await get_gitlab_job_creation_time(
+                project, failed_job_id, deadline
+            )
+            if failed_job_created_at is None or failed_job_created_at >= passing_job_created_at:
+                continue
+            check_deadline(deadline)
+            discussion.resolved = True
+            await run_blocking(discussion.save)
+
+        except (
+            gitlab.exceptions.GitlabGetError,
+            gitlab.exceptions.GitlabUpdateError,
+        ) as exc:
+            if exc.response_code != 404:
+                raise
+            LOG.info(
+                "GitLab discussion %s not found in project %s MR !%s. Skipping.",
+                discussion_id, job.project_name, job.mr_iid,
+            )
+            continue
+        LOG.info("Resolved GitLab discussion %s after job %s", discussion_id, job.id)
+
+
+async def get_gitlab_job_creation_time(
+    project: gitlab.v4.objects.Project, job_id: int, deadline: float,
+) -> datetime | None:
+    """Fetch a job's creation time if GitLab still has the job."""
+    check_deadline(deadline)
+    try:
+        job = await run_blocking(project.jobs.get, job_id)
+    except gitlab.exceptions.GitlabGetError as exc:
+        if exc.response_code != 404:
+            raise
+        LOG.info(
+            "GitLab job %s not found in project %s. Leaving discussion open.",
+            job_id, project.id,
+        )
+        return None
+    return datetime.fromisoformat(job.attributes.get("created_at"))
 
 
 def is_eligible_package(project_name: str):
