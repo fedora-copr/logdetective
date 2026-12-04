@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import responses
 from gitlab import Gitlab
+from gitlab.exceptions import GitlabUpdateError
 
 from logdetective.database.models import (
     AnalyzeRequestMetrics,
@@ -14,7 +15,7 @@ from logdetective.database.models import (
 )
 from logdetective.gitlab import comment_on_mr, resolve_prior_log_detective_threads
 from logdetective.models import APIResponse, JobHook
-from tests.test_helpers import mock_config
+from tests.test_helpers import DatabaseFactory, mock_config
 
 
 @pytest.fixture
@@ -35,6 +36,77 @@ def gitlab_resolution_api():
         })
         api.get(f"{project_url}/merge_requests/99", json={"iid": 99})
         yield api, f"{project_url}/merge_requests/99", job_hook
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "discussion_state", ["open", "recorded_after_cutoff", "already_resolved"]
+)
+async def test_resolve_recorded_gitlab_discussion(
+    gitlab_resolution_api, mock_config, discussion_state,
+):
+    """Only eligible, unresolved discussions selected from PostgreSQL are updated."""
+    api, mr_url, job_hook = gitlab_resolution_api
+    discussion_url = f"{mr_url}/discussions/recorded"
+    late = discussion_state == "recorded_after_cutoff"
+    resolved = discussion_state == "already_resolved"
+    if not late:
+        api.get(discussion_url, json={
+            "id": "recorded", "notes": [{"resolvable": True, "resolved": resolved}],
+        })
+    if discussion_state == "open":
+        api.put(discussion_url, json={"id": "recorded"}, match=[
+            responses.matchers.json_params_matcher({"resolved": True}),
+        ])
+
+    async with DatabaseFactory().make_new_db() as session_factory:
+        async with session_factory.begin() as session:
+            session.add(Comments(
+                forge=Forge.gitlab_com,
+                comment_id="recorded",
+                created_at=datetime(2026, 11, 1, 13 if late else 11, tzinfo=timezone.utc),
+                merge_request_job=GitlabMergeRequestJobs(
+                    forge=Forge.gitlab_com, project_id=42, mr_iid=99, job_id=100,
+                ),
+            ))
+        async with asyncio.timeout(10) as timeout:
+            await resolve_prior_log_detective_threads(
+                Gitlab(url="https://gitlab.com"), Forge.gitlab_com, job_hook, timeout,
+            )
+
+    discussion_calls = [
+        (call.request.method, call.request.url)
+        for call in api.calls if call.request.url.startswith(f"{mr_url}/discussions")
+    ]
+    expected_calls = {
+        "open": [("GET", discussion_url), ("PUT", discussion_url)],
+        "recorded_after_cutoff": [],
+        "already_resolved": [("GET", discussion_url)],
+    }
+    assert discussion_calls == expected_calls[discussion_state]
+
+
+@pytest.mark.asyncio
+async def test_resolver_propagates_discussion_permission_error(gitlab_resolution_api, mock_config):
+    """A failed update remains an error unless the discussion has disappeared."""
+    api, mr_url, job_hook = gitlab_resolution_api
+    discussion_url = f"{mr_url}/discussions/forbidden"
+    api.get(discussion_url, json={
+        "id": "forbidden", "notes": [{"resolvable": True, "resolved": False}],
+    })
+    api.put(discussion_url, status=403)
+
+    with patch.object(
+        GitlabMergeRequestJobs, "get_discussions_for_mr", new_callable=AsyncMock,
+        return_value=["forbidden"],
+    ):
+        with pytest.raises(GitlabUpdateError) as error:
+            async with asyncio.timeout(10) as timeout:
+                await resolve_prior_log_detective_threads(
+                    Gitlab(url="https://gitlab.com"), Forge.gitlab_com, job_hook, timeout,
+                )
+
+    assert error.value.response_code == 403
 
 
 @pytest.mark.asyncio
