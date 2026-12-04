@@ -286,8 +286,8 @@ share the original deadline. Retries never reset it; completed suite baseline
 evidence is reused. Expiry is a task-level `timeout`, never a retrieval warning
 or partial success. Queue waiting, terminal database publication, GitLab comment
 publication and associated records/metrics, and necessary cleanup are excluded.
-For an eligible GitLab job, the worker posts the comment and updates its metrics
-before marking the task complete; publishing is not a separate queued job.
+For an eligible failed GitLab job, the worker posts the comment and updates its
+metrics before marking the task complete; publishing is not a separate queued job.
 Existing HTTP, provider, Koji retrieval and retry limits still apply.
 
 Clients cancel unwanted work through `DELETE /tasks/{id}`; stopping polling does
@@ -479,9 +479,20 @@ under `test_results/` by default.
 
 GitLab uses `POST /webhook/gitlab/job_events` when at least one instance is
 configured. It requires `X-Gitlab-Instance` set to a recognized, configured
-forge URL. The webhook returns `204` after durable queue admission and has no
-public task resource. An expired GitLab source still awaiting retention cleanup
-receives `409` on redelivery.
+forge URL. For eligible RPM build jobs in merge request pipelines,
+`failed` triggers analysis and `success` triggers thread resolution.
+The resolver closes open, resolvable Log Detective discussions on the same MR
+linked to failed jobs created before the passing job's creation.
+If GitLab no longer has the failed job, the resolver leaves its discussion open.
+When Log Detective publishes an analysis for an MR with other analyses, it
+compares the linked GitLab jobs' creation times. It collapses superseded
+analyses with a notice and resolves their open, resolvable discussions. An
+analysis that arrives late can itself be superseded by an already posted
+analysis for a later-created job.
+
+The webhook returns `204` after durable queue admission or on an unexpired
+redelivery and has no public task resource. Redelivering an expired source
+still awaiting retention cleanup returns `409`.
 
 > **Note:** If the server operator configures webhook secrets for that GitLab
 > instance, the GitLab webhook must send one in `X-Gitlab-Token`. This webhook
@@ -507,13 +518,14 @@ in JSON format with a `metrics` list of dictionaries containing metadata
 about endpoint type and time series of data aggregated at the given granularity.
 For asynchronous generic and Koji analysis, response time runs from request
 receipt until the first terminal task response is sent by `GET /tasks/{task_id}`;
-active polling responses do not count. For GitLab webhooks, it runs from request
-receipt until the analysis result is published as a merge request comment.
+active polling responses do not count. For GitLab failed-build analysis, it runs
+from request receipt until the analysis result is published as a merge request
+comment. GitLab thread resolution records request counts and completion time.
 Completion time runs from request receipt to the terminal outcome, including time
 waiting in the queue. Response length measures the serialized analysis result in
 characters when one is available.
 
-1. `ENDPOINT_TYPE`: `analyze`, `analyze-koji`, or `analyze-gitlab`.
+1. `ENDPOINT_TYPE`: `analyze`, `analyze-koji`, `analyze-tft`, `analyze-gitlab`, or `resolve-gitlab-threads`.
 2. `start_time`: Timestamp, indicating inclusive start of the query
 3. `end_time`: Optional exclusive timestamp, defaults to current UTC time
 4. `time_period`: Granularity of the aggregation, 'hour', 'day' or 'month'.
@@ -674,7 +686,7 @@ Here, **task envelope** means the JSON object shown in [Task responses](#task-re
 | `DELETE /tasks/{id}` | `200 OK` | Task envelope; cancellation is confirmed or the task was already cancelled. |
 | `DELETE /tasks/{id}` | `404 Not Found` | JSON `detail`; the task is absent or belongs to another token. |
 | `DELETE /tasks/{id}` | `409 Conflict` | JSON `detail`; a completed task cannot be cancelled. |
-| `POST /webhook/gitlab/job_events` | `204 No Content` | Empty body; the event was durably admitted. Available only when a GitLab instance is configured. |
+| `POST /webhook/gitlab/job_events` | `204 No Content` | Empty body; the event was durably admitted or matches an unexpired task. Available only when a GitLab instance is configured. |
 | `POST /webhook/gitlab/job_events` | `400 Bad Request` | Empty body; `X-Gitlab-Instance` is not a recognized forge. |
 | `POST /webhook/gitlab/job_events` | `401 Unauthorized` | Empty body; the configured GitLab webhook token is missing or invalid. |
 | `POST /webhook/gitlab/job_events` | `404 Not Found` | Empty body; the forge is recognized but is not configured. |
