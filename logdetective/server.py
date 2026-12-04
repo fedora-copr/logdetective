@@ -196,7 +196,7 @@ def task_representation(task: TaskAnalysis) -> TaskResponse:
             code=task.error_code,
             message=task.error_message or "Analysis failed",
         )
-    if task.task_type == TaskType.GITLAB:
+    if task.task_type in (TaskType.GITLAB, TaskType.RESOLVE_GITLAB_THREADS):
         raise RuntimeError("GitLab webhook tasks do not have a public representation")
     return TaskResponse(
         id=task.task_id,

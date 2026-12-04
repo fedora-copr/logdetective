@@ -310,7 +310,7 @@ class TaskAnalysis(Base):  # pylint: disable=too-many-instance-attributes
             cls._verify_unexpired(existing)
             # GitLab can redeliver the same job event with updated incidental
             # fields. Its stable forge/build identity owns one internal task.
-            if task_type == TaskType.GITLAB:
+            if task_type in (TaskType.GITLAB, TaskType.RESOLVE_GITLAB_THREADS):
                 return existing, False
             if existing.request_hash != request_hash:
                 raise TaskConflictError("Source task already exists with different input")
@@ -366,7 +366,7 @@ class TaskAnalysis(Base):  # pylint: disable=too-many-instance-attributes
             cls._verify_unexpired(existing)
             if existing.task_id == task_id:
                 cls._verify_retry(existing, owner_token_name, task_type, request_hash)
-            elif task_type == TaskType.GITLAB:
+            elif task_type in (TaskType.GITLAB, TaskType.RESOLVE_GITLAB_THREADS):
                 return existing, False
             elif existing.request_hash != request_hash:
                 raise TaskConflictError(

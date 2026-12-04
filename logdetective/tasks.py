@@ -78,6 +78,12 @@ async def analyze_gitlab(context: JobContext, task_id: str) -> None:
     await _execute(context, task_id)
 
 
+@app.task(queue="analysis", pass_context=True, retry=False)
+async def resolve_gitlab_threads(context: JobContext, task_id: str) -> None:
+    """Resolve discussions for a successful GitLab build without automatic replay."""
+    await _execute(context, task_id)
+
+
 @app.periodic(cron="*/1 * * * *", periodic_id="reconcile-analysis-jobs")
 @app.task(queue="maintenance", queueing_lock="reconcile-analysis-jobs")
 async def reconcile_analysis_jobs(timestamp: int) -> None:  # pylint: disable=too-many-branches

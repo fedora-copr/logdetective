@@ -32,7 +32,9 @@ from logdetective.exceptions import (
     LogDetectiveKojiException,
     RemoteLogError,
 )
-from logdetective.gitlab import process_gitlab_job_event
+from logdetective.gitlab import (
+    process_gitlab_job_event, resolve_prior_log_detective_threads
+)
 from logdetective.koji import get_failed_log_from_task
 from logdetective.models import (
     APIResponse,
@@ -251,6 +253,19 @@ async def _execute_gitlab(
     return TaskOutcome(response=None, metadata=None)
 
 
+async def _execute_gitlab_resolution(
+    payload_data: dict[str, Any], timeout: asyncio.Timeout, stack: AsyncExitStack,
+) -> TaskOutcome:
+    forge = Forge(payload_data["forge"])
+    job_hook = JobHook.model_validate(payload_data["job_hook"])
+    config = SERVER_CONFIG.gitlab.instances[forge.value]
+    token = config.api_token
+    connection = Gitlab(url=config.url, private_token=token, timeout=config.timeout)
+    stack.push_async_callback(run_blocking, connection.session.close)
+    await resolve_prior_log_detective_threads(connection, forge, job_hook, timeout)
+    return TaskOutcome(response=None, metadata=None)
+
+
 async def execute_task(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     task_type: TaskType,
     payload_data: dict[str, Any],
@@ -262,6 +277,8 @@ async def execute_task(  # pylint: disable=too-many-arguments,too-many-positiona
     """Execute one validated durable payload in the Procrastinate worker."""
     if task_type == TaskType.GITLAB:
         return await _execute_gitlab(payload_data, metrics_id, timeout, stack)
+    if task_type == TaskType.RESOLVE_GITLAB_THREADS:
+        return await _execute_gitlab_resolution(payload_data, timeout, stack)
     deadline = timeout.when()
     assert deadline is not None
     if task_type == TaskType.GENERIC:
@@ -329,8 +346,9 @@ async def run_task(task_id: str, job_id: int) -> None:  # pylint: disable=too-ma
                     )
                     if timeout.when() is not None:
                         check_deadline(deadline)
-                    if task.task_type != TaskType.GITLAB and outcome.response is None:
-                        raise RuntimeError("Analysis task returned no response")
+                    if task.task_type not in (TaskType.GITLAB, TaskType.RESOLVE_GITLAB_THREADS):
+                        if outcome.response is None:
+                            raise RuntimeError("Analysis task returned no response")
         except Exception as exc:
             LOG.exception("Analysis task %s failed", public_id)
             code, message = public_error(exc)
