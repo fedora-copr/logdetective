@@ -62,7 +62,7 @@ async def test_create_and_get_GitlabMergeRequestJobs():
 
 
 @pytest.mark.asyncio
-async def test_create_and_get_Comments():
+async def test_create_Comments():
     async with DatabaseFactory().make_new_db() as _:
         forge = Forge.gitlab_com
         mr_id = await GitlabMergeRequestJobs.create(
@@ -107,23 +107,6 @@ async def test_create_and_get_Comments():
                 job_id=33,
                 comment_id="7890",
             )
-
-        # one more comment for the same merge request
-        comment_db_id = await Comments.create(
-            forge,
-            project_id=123,
-            mr_iid=456,
-            job_id=23,
-            comment_id="7892",
-        )
-        assert comment_db_id
-
-        comment = await Comments.get_latest_comment(forge, 123, 456)
-        assert comment.id == comment_db_id
-
-        # Try to get a comment on an MR that doesn't exist
-        comment = await Comments.get_latest_comment(forge, 123, 457)
-        assert comment is None
 
         # Try to create a comment associated with a job of very
         # high ID ( > 31 bits)

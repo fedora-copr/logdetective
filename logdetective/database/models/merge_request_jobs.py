@@ -10,7 +10,6 @@ from sqlalchemy import (
     String,
     ForeignKey,
     UniqueConstraint,
-    desc,
     select,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -275,35 +274,3 @@ class Comments(Base):
             session.add(comment)
             await session.flush()
             return comment.id
-
-    @classmethod
-    async def get_latest_comment(
-        cls,
-        forge: Forge,
-        project_id: int,
-        mr_iid: int,
-    ) -> Optional["Comments"]:
-        """Search for the latest comment in the merge request.
-
-        Args:
-          forge: forge name
-          project_id: forge project id
-          mr_iid: merge request forge iid
-        """
-        query = (
-            select(cls)
-            .join(
-                GitlabMergeRequestJobs,
-                cls.merge_request_job_id == GitlabMergeRequestJobs.id,
-            )
-            .filter(
-                GitlabMergeRequestJobs.forge == forge,
-                GitlabMergeRequestJobs.project_id == project_id,
-                GitlabMergeRequestJobs.mr_iid == mr_iid,
-            )
-            .order_by(desc(cls.created_at))
-        )
-        async with transaction(commit=False) as session:
-            query_result = await session.execute(query)
-            comment = query_result.scalars().first()
-            return comment
