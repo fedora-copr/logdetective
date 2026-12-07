@@ -510,10 +510,11 @@ async def resolve_prior_log_detective_threads(
 
 
 async def get_gitlab_job_creation_time(
-    project: gitlab.v4.objects.Project, job_id: int, deadline: float,
+    project: gitlab.v4.objects.Project, job_id: int, deadline: float | None = None,
 ) -> datetime | None:
-    """Fetch a job's creation time if GitLab still has the job."""
-    check_deadline(deadline)
+    """Fetch a job's creation time when available."""
+    if deadline is not None:
+        check_deadline(deadline)
     try:
         job = await run_blocking(project.jobs.get, job_id)
     except gitlab.exceptions.GitlabGetError as exc:
@@ -524,7 +525,8 @@ async def get_gitlab_job_creation_time(
             job_id, project.id,
         )
         return None
-    return datetime.fromisoformat(job.attributes.get("created_at"))
+    created_at = job.attributes.get("created_at")
+    return datetime.fromisoformat(created_at) if created_at else None
 
 
 def is_eligible_package(project_name: str):
@@ -737,10 +739,6 @@ async def comment_on_mr(  # pylint: disable=too-many-arguments disable=too-many-
         response.explanation,
     )
 
-    # First, we'll see if there's an existing comment on this Merge Request
-    # and wrap it in <details></details> to reduce noise.
-    await suppress_latest_comment(forge, project, merge_request_iid)
-
     # Get the formatted short comment.
     short_comment = await run_blocking(
         generate_mr_comment,
@@ -782,15 +780,16 @@ async def comment_on_mr(  # pylint: disable=too-many-arguments disable=too-many-
     await run_blocking(note.save)
 
     # Save the new comment to the database
-    metrics = await AnalyzeRequestMetrics.get_metric_by_id(metrics_id)
     await Comments.create(
         forge,
         project.id,
         merge_request_iid,
         job.id,
         str(discussion.id),
-        metrics,
+        await AnalyzeRequestMetrics.get_metric_by_id(metrics_id),
     )
+
+    await suppress_older_comments(forge, project, merge_request, job, str(discussion.id))
 
     # If there is already a newer passing build job, resolve the posted comment.
     try:
@@ -821,44 +820,76 @@ async def comment_on_mr(  # pylint: disable=too-many-arguments disable=too-many-
         return
 
 
-async def suppress_latest_comment(
-    gitlab_instance: Forge,
+async def suppress_older_comments(
+    forge: Forge,
     project: gitlab.v4.objects.Project,
-    merge_request_iid: int,
+    merge_request: gitlab.v4.objects.ProjectMergeRequest,
+    job: gitlab.v4.objects.ProjectJob,
+    discussion_id: str,
 ) -> None:
-    """Look up the latest comment on this Merge Request, if any, and wrap it
-    in a <details></details> block with a comment indicating that it has been
-    superseded by a new push."""
-
-    # Ask the database for the last known comment for this MR
-    previous_comment = await Comments.get_latest_comment(
-        gitlab_instance, project.id, merge_request_iid
+    """Resolve and collapse MR's discussions posted by Log Detective,
+    based on GitLab job creation order."""
+    current_created_at = datetime.fromisoformat(job.created_at)
+    discussion_jobs = await GitlabMergeRequestJobs.get_discussions_for_mr(
+        forge, project.id, merge_request.iid,
     )
+    to_suppress: set[str] = set()
+    for other_id, other_job in discussion_jobs:
+        if other_job == job.id:
+            continue
+        try:
+            other_created_at = await get_gitlab_job_creation_time(project, other_job)
+        except (gitlab.exceptions.GitlabError, RequestException):
+            LOG.warning(
+                "Could not check for discussion %s in GitLab job %s",
+                other_id, create_job_context(job), exc_info=True,
+            )
+            continue
+        if other_created_at is None:
+            continue
+        to_suppress.add(
+            other_id if other_created_at <= current_created_at else discussion_id
+        )
 
-    if previous_comment is None:
-        # No existing comment, so nothing to do.
+    for discussion in to_suppress:
+        try:
+            await suppress_discussion(merge_request, discussion)
+        except (gitlab.exceptions.GitlabError, RequestException):
+            LOG.warning(
+                "Could not supersede GitLab discussion %s in %s",
+                discussion, create_job_context(job), exc_info=True,
+            )
+
+
+async def suppress_discussion(
+    merge_request: gitlab.v4.objects.ProjectMergeRequest,
+    discussion_id: str,
+) -> None:
+    """Collapse a superseded analysis and resolve its discussion if it is open."""
+    discussion = await run_blocking(merge_request.discussions.get, discussion_id)
+    notes = discussion.attributes.get("notes", [])
+    prefix = "This comment has been superseded"
+
+    if not notes:
         return
 
-    # Retrieve its content from the Gitlab API
-
-    # Look up the merge request
-    merge_request = await run_blocking(project.mergerequests.get, merge_request_iid)
-
-    # Find the discussion matching the latest comment ID
-    discussion = await run_blocking(
-        merge_request.discussions.get, previous_comment.comment_id
+    is_superseded = notes[0].get("body").startswith(prefix)
+    is_resolvable = not discussion.attributes.get("individual_note") and any(
+        n.get("resolvable") and not n.get("resolved") for n in notes
     )
 
-    # Get the ID of the first note
-    note_id = discussion.attributes["notes"][0]["id"]
-    note = await run_blocking(discussion.notes.get, note_id)
+    if not is_superseded:
+        note = await run_blocking(discussion.notes.get, notes[0]["id"])
+        if not note.body.startswith(prefix):
+            note.body = (
+                f"{prefix} by a newer Log Detective analysis."
+                f"\n<details>\n{note.body}\n</details>"
+            )
+            await run_blocking(note.save)
 
-    # Wrap the note in <details>, indicating why.
-    note.body = (
-        "This comment has been superseded by a newer "
-        f"Log Detective analysis.\n<details>\n{note.body}\n</details>"
-    )
-    await run_blocking(note.save)
+    if is_resolvable:
+        discussion.resolved = True
+        await run_blocking(discussion.save)
 
 
 def generate_mr_comment(
