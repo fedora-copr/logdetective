@@ -16,7 +16,7 @@ from logdetective.agents.common import (
     AnalysisAttempt, analysis_attempt, build_tool_setup, inference_retry, run_agent,
 )
 from logdetective.agents.tools import DrainExtractorTool, ExtractorTool
-from logdetective.config import PROMPT_CONFIG, SERVER_CONFIG, SKIP_SNIPPETS_CONFIG
+from logdetective.config import SERVER_CONFIG, SKIP_SNIPPETS_CONFIG, get_prompt_manager
 from logdetective.models import (
     Snippet, TestingFarmAgentOutput, TestingFarmEvidenceIndex, TestingFarmSuiteRequest,
 )
@@ -113,15 +113,16 @@ async def _run_suite_attempt(
     )
     if drain is not None:
         drain.extracted_snippets.extend(evidence.values())
+    prompts = get_prompt_manager()
     agent = RequirementAgent(
         llm=chat_model, memory=UnconstrainedMemory(),
         name="testing-farm-suite-agent",
         middlewares=[_validate_suite_answer(eligible_case_ids, has_cases=bool(request.cases))],
-        instructions=PROMPT_CONFIG.testing_farm_system_prompt,
+        instructions=prompts.testing_farm_system_prompt,
         role=SERVER_CONFIG.inference.system_role,
         tools=setup.tools, requirements=setup.requirements,
     )
-    prompt = PROMPT_CONFIG.testing_farm_suite_start_prompt(
+    prompt = prompts.testing_farm_suite_start_prompt(
         request, [snippet.model_dump() for snippet in evidence.values()],
         {tool.name for tool in setup.tools}, set(artifacts), eligible_case_ids,
     )

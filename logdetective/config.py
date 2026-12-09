@@ -42,7 +42,11 @@ def load_server_config(path: str | None) -> Config:
 
 SERVER_CONFIG = load_server_config(SERVER_CONFIG_PATH)
 
-PROMPT_CONFIG = PromptManager(PROMPT_PATH, server_config=SERVER_CONFIG)
+
+@cache
+def get_prompt_manager() -> PromptManager:
+    """Load and cache prompt templates on first use."""
+    return PromptManager(PROMPT_PATH, server_config=SERVER_CONFIG)
 
 
 def get_log(config: Config):

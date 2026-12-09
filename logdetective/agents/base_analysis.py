@@ -12,7 +12,7 @@ from beeai_framework.tools.think import ThinkTool
 from logdetective.agents.common import (
     analysis_attempt, build_tool_setup, inference_retry, run_agent, to_api_response,
 )
-from logdetective.config import LOG, PROMPT_CONFIG, SERVER_CONFIG
+from logdetective.config import LOG, SERVER_CONFIG, get_prompt_manager
 from logdetective.models import APIResponse, BuildMetadata
 from logdetective.remote_log import RemoteLog
 
@@ -32,11 +32,12 @@ async def analyze_artifacts(
         setup.requirements.insert(0, ConditionalRequirement(
             ThinkTool, force_at_step=1, consecutive_allowed=False, max_invocations=2,
         ))
+        prompts = get_prompt_manager()
         agent = RequirementAgent(
             llm=chat_model,
             memory=UnconstrainedMemory(),
             name="log-detective-agent",
-            instructions=PROMPT_CONFIG.default_system_prompt,
+            instructions=prompts.default_system_prompt,
             role=SERVER_CONFIG.inference.system_role,
             tools=setup.tools,
             requirements=setup.requirements,
@@ -52,14 +53,14 @@ async def analyze_artifacts(
             if build_metadata.infra_status and re.match(xml_closing_tag, build_metadata.infra_status):
                 LOG.warning("Suspicious infra_status field - contains xml tags - rejecting")
                 build_metadata.infra_status = None
-            agent_input = PROMPT_CONFIG.agent_start_prompt(
+            agent_input = prompts.agent_start_prompt(
                 artifacts=list(artifacts),
                 commentary=build_metadata.commentary,
                 infra_status=build_metadata.infra_status,
                 available_tools=available_tools,
             )
         else:
-            agent_input = PROMPT_CONFIG.agent_start_prompt(
+            agent_input = prompts.agent_start_prompt(
                 artifacts=list(artifacts), available_tools=available_tools,
             )
 

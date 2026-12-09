@@ -1,10 +1,32 @@
 """Worker process startup behavior."""
 
+from importlib.util import find_spec, module_from_spec
 from unittest.mock import patch
 
 import pytest
 
-from logdetective import config, utils, worker
+from logdetective import config, constants, utils, worker
+
+
+def test_config_import_does_not_require_prompts(monkeypatch, tmp_path):
+    """Execute config in a fresh module without changing the shared config."""
+    monkeypatch.setattr(constants, "PROMPT_PATH", str(tmp_path))
+    spec = find_spec(config.__name__)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(module_from_spec(spec))
+
+
+def test_maintenance_worker_starts_without_prompts():
+    """Starting the maintenance queue does not load prompts."""
+    config.get_prompt_manager.cache_clear()
+    with (
+        patch.object(worker.app, "run_worker"),
+        patch.object(
+            config, "PromptManager", side_effect=AssertionError("Worker startup loaded prompts")
+        ) as prompt_manager,
+    ):
+        worker.main("maintenance")
+    prompt_manager.assert_not_called()
 
 
 @pytest.mark.parametrize("dsn", [None, "https://public@example.com/1"])
