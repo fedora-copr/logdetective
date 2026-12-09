@@ -196,7 +196,7 @@ def task_representation(task: TaskAnalysis) -> TaskResponse:
             code=task.error_code,
             message=task.error_message or "Analysis failed",
         )
-    if task.task_type == TaskType.GITLAB:
+    if task.task_type in (TaskType.GITLAB, TaskType.RESOLVE_GITLAB_THREADS):
         raise RuntimeError("GitLab webhook tasks do not have a public representation")
     return TaskResponse(
         id=task.task_id,
@@ -427,6 +427,7 @@ class MetricRoute(str, Enum):
     ANALYZE_GITLAB_JOB = "analyze-gitlab"
     ANALYZE_KOJI_TASK = "analyze-koji"
     ANALYZE_TFT = "analyze-tft"
+    RESOLVE_GITLAB_THREADS = "resolve-gitlab-threads"
 
 
 ROUTE_TO_ENDPOINT_TYPES = {
@@ -434,6 +435,7 @@ ROUTE_TO_ENDPOINT_TYPES = {
     MetricRoute.ANALYZE_GITLAB_JOB: EndpointType.ANALYZE_GITLAB_JOB,
     MetricRoute.ANALYZE_KOJI_TASK: EndpointType.ANALYZE_KOJI_TASK,
     MetricRoute.ANALYZE_TFT: EndpointType.ANALYZE_TFT,
+    MetricRoute.RESOLVE_GITLAB_THREADS: EndpointType.RESOLVE_GITLAB_THREADS,
 }
 
 
@@ -451,7 +453,10 @@ async def get_metrics(
     """
     endpoint_type = ROUTE_TO_ENDPOINT_TYPES[route]
 
-    if endpoint_type == EndpointType.ANALYZE_GITLAB_JOB and not SERVER_CONFIG.gitlab.instances:
+    if endpoint_type in (
+        EndpointType.ANALYZE_GITLAB_JOB,
+        EndpointType.RESOLVE_GITLAB_THREADS,
+    ) and not SERVER_CONFIG.gitlab.instances:
         raise HTTPException(
             status_code=404,
             detail="No gitlab instance configured, skipping metrics collection."

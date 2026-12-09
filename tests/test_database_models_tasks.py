@@ -31,7 +31,7 @@ from logdetective.models import (
 )
 from logdetective.procrastinate_app import app
 from logdetective.database.base import transaction
-from logdetective.tasks import analyze_generic
+from logdetective.tasks import analyze_generic, resolve_gitlab_threads
 
 
 @pytest.mark.asyncio
@@ -130,6 +130,7 @@ def test_task_enum_values_are_lowercase_and_match_database_labels() -> None:
         "koji",
         "gitlab",
         "tft_suite",
+        "resolve_gitlab_threads"
     ]
     assert TaskAnalysis.__table__.c.state.type.enums == [
         state.value for state in AnalysisState
@@ -193,7 +194,11 @@ async def procrastinate_schema() -> AsyncGenerator[None, None]:
     connector = PsycopgConnector(conninfo=DatabaseFactory.get_pg_test_conninfo())
     with app.replace_connector(connector):
         async with app.open_async():
-            await app.schema_manager.apply_schema_async()
+            schema = await connector.execute_query_one_async(
+                "SELECT to_regclass('procrastinate_jobs') AS jobs_table"
+            )
+            if schema["jobs_table"] is None:
+                await app.schema_manager.apply_schema_async()
             yield
 
 
@@ -279,14 +284,16 @@ async def test_expired_task_id_cannot_be_reused_before_cleanup():
 
 
 @pytest.mark.asyncio
-async def test_expired_source_id_cannot_be_reused_before_cleanup():
+@pytest.mark.parametrize("task_type", [TaskType.GITLAB, TaskType.RESOLVE_GITLAB_THREADS])
+async def test_expired_source_id_cannot_be_reused_before_cleanup(task_type):
     database = DatabaseFactory()
+    job_status = "failed" if task_type == TaskType.GITLAB else "success"
     async with database.make_new_db():
         task, _ = await TaskAnalysis.admit(
             task_id=uuid4(),
             owner_token_name=None,
-            task_type=TaskType.GITLAB,
-            input_payload={"forge": "gitlab.com", "status": "failed"},
+            task_type=task_type,
+            input_payload={"forge": "gitlab.com", "status": job_status},
             request_size=0,
             deferrable_task=FakeDeferrable(),
             endpoint=None,
@@ -302,8 +309,8 @@ async def test_expired_source_id_cannot_be_reused_before_cleanup():
             await TaskAnalysis.admit(
                 task_id=uuid4(),
                 owner_token_name=None,
-                task_type=TaskType.GITLAB,
-                input_payload={"forge": "gitlab.com", "status": "failed"},
+                task_type=task_type,
+                input_payload={"forge": "gitlab.com", "status": job_status},
                 request_size=0,
                 deferrable_task=FakeDeferrable(99),
                 endpoint=None,
@@ -396,6 +403,55 @@ async def test_concurrent_admission_atomically_creates_one_real_job(
             )
             assert job_count is not None
             assert queue_count is not None
+            assert job_count == queue_count == 1
+
+
+@pytest.mark.asyncio
+async def test_gitlab_resolver_redelivery_reuses_one_real_job(procrastinate_schema: None) -> None:
+    """A changed redelivery reuses the task, queue job, and metric for its source."""
+    task_id, duplicate_id = uuid4(), uuid4()
+    source_id = "https://gitlab.com:123"
+    event = {"forge": "https://gitlab.com", "status": "success"}
+    database = DatabaseFactory()
+    async with database.make_new_db():
+        first, created = await TaskAnalysis.admit(
+            task_id=task_id,
+            owner_token_name=None,
+            task_type=TaskType.RESOLVE_GITLAB_THREADS,
+            input_payload=event,
+            request_size=0,
+            deferrable_task=resolve_gitlab_threads,
+            endpoint=EndpointType.RESOLVE_GITLAB_THREADS,
+            source_id=source_id,
+        )
+        duplicate, duplicate_created = await TaskAnalysis.admit(
+            task_id=duplicate_id,
+            owner_token_name=None,
+            task_type=TaskType.RESOLVE_GITLAB_THREADS,
+            input_payload={**event, "duration": 10},
+            request_size=0,
+            deferrable_task=resolve_gitlab_threads,
+            endpoint=EndpointType.RESOLVE_GITLAB_THREADS,
+            source_id=source_id,
+        )
+
+        assert created and not duplicate_created
+        assert first.task_id == duplicate.task_id == task_id
+        assert first.procrastinate_job_id == duplicate.procrastinate_job_id
+        assert first.response_metrics_id is not None
+        assert first.response_metrics_id == duplicate.response_metrics_id
+        async with database.SessionFactory() as session:
+            job_count = await session.scalar(
+                text("SELECT count(*) FROM task_analysis WHERE task_id IN (:first, :duplicate)"),
+                {"first": task_id, "duplicate": duplicate_id},
+            )
+            queue_count = await session.scalar(
+                text(
+                    "SELECT count(*) FROM procrastinate_jobs "
+                    "WHERE args ->> 'task_id' IN (:first, :duplicate)"
+                ),
+                {"first": str(task_id), "duplicate": str(duplicate_id)},
+            )
             assert job_count == queue_count == 1
 
 

@@ -68,6 +68,10 @@ curl --header "Content-Type: application/json" --request POST \
 The request returns `202 Accepted` with a `Location` header for polling.
 Endpoint schemas are available from the running server at `/docs` and `/openapi.json`.
 
+Log Detective analyzes failed GitLab RPM builds and resolves its older merge
+request discussions when an eligible build passes. See the
+[GitLab webhook guide](docs/api.md#koji-and-gitlab).
+
 ## Documentation
 
 - [API guide](docs/api.md): API structure and operation
