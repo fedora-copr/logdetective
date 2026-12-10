@@ -30,7 +30,10 @@ keys/fingerprints replaced with Fs. This is intentional, not an error.
 
 ## Response format
 
-Brief, plain text only. Reference original error messages with artifact name and location.
+Use brief, plain text only.
+Reference original error messages and snippets using their source_file and line_number.
+The response automatically includes the extracted snippets with their log blocks and tracebacks.
+Explanation should summarize findings from snippets.
 Do not mention tools or analysis steps.
 One paragraph if possible.
 
