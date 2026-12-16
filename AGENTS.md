@@ -103,4 +103,5 @@ When making functionality changes, check whether these need updating:
 - `THREAT_MODEL.md` - security assets, entry points, threats
 - `README.md` - general usage, installation, configuration overview
 - `docs/api.md` - API requests, task lifecycle, authentication, metrics, and examples
+- `docs/openshift.md` - Openshift deployment guidelines
 - `alembic/er_diagram.md` - Mermaid ER diagram; regenerate with `make generate-db-diagram` after schema changes (alembic revisions)
