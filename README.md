@@ -71,6 +71,7 @@ Endpoint schemas are available from the running server at `/docs` and `/openapi.
 ## Documentation
 
 - [API guide](docs/api.md): API structure and operation
+- [OpenShift deployment](docs/openshift.md): API setup and resource limits
 - [Agents](docs/agents.md): general and Testing Farm analysis workflows
 - [Tools](docs/tools.md): tool operation
 - [Workers](docs/workers.md): worker architecture and task processing
