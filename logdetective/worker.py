@@ -10,12 +10,10 @@ from logdetective.utils import init_sentry
 def main(queue: str) -> None:
     """Initialize Sentry and run one queue with its worker limit.
 
-    The maintenance worker has its own job slot so analysis work cannot occupy
-    the capacity used for reconciliation and expiry.
+    Maintenance and GitLab resolution each have a dedicated job slot.
 
     Args:
-        queue: Either ``analysis`` or ``maintenance``, consumed by this worker
-            process alone.
+        queue: ``analysis``, ``maintenance``, or ``gitlab-resolution``.
 
     Returns:
         ``None`` after the Procrastinate worker shuts down. During normal service
@@ -34,5 +32,5 @@ def main(queue: str) -> None:
 
 if __name__ == "__main__":
     parser = ArgumentParser(description="Run one Log Detective worker queue")
-    parser.add_argument("queue", choices=("analysis", "maintenance"))
+    parser.add_argument("queue", choices=("analysis", "maintenance", "gitlab-resolution"))
     main(parser.parse_args().queue)

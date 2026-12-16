@@ -56,8 +56,9 @@ sequenceDiagram
     end
 ```
 
-The GitLab webhook uses the same durable admission and worker path, but its
-acknowledgement is `204 No Content` and it does not expose a polling URL.
+The GitLab webhook uses the same durable admission. It sends failed builds to
+the analysis queue and successful builds to the GitLab resolution queue. It
+acknowledges requests with `204 No Content` without exposing a polling URL.
 
 ## Authentication
 

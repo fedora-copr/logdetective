@@ -78,7 +78,7 @@ async def analyze_gitlab(context: JobContext, task_id: str) -> None:
     await _execute(context, task_id)
 
 
-@app.task(queue="analysis", pass_context=True, retry=False)
+@app.task(queue="gitlab-resolution", pass_context=True, retry=False)
 async def resolve_gitlab_threads(context: JobContext, task_id: str) -> None:
     """Resolve discussions for a successful GitLab build without automatic replay."""
     await _execute(context, task_id)
@@ -103,18 +103,19 @@ async def reconcile_analysis_jobs(timestamp: int) -> None:  # pylint: disable=to
         have been fenced in application state.
     """
     LOG.debug("Reconciling analysis jobs for periodic timestamp %s", timestamp)
-    stalled = await app.job_manager.get_stalled_jobs(
-        queue="analysis",
-        seconds_since_heartbeat=SERVER_CONFIG.task_queue.stalled_worker_timeout,
-    )
-    for job in stalled:
-        if job.id is None:
-            continue
-        await TaskAnalysis.mark_queue_failure(
-            job.id, SERVER_CONFIG.task_queue.retention_days
+    for queue in ("analysis", "gitlab-resolution"):
+        stalled = await app.job_manager.get_stalled_jobs(
+            queue=queue,
+            seconds_since_heartbeat=SERVER_CONFIG.task_queue.stalled_worker_timeout,
         )
-        await app.job_manager.finish_job(job, Status.FAILED, delete_job=False)
-        LOG.info("Marked stalled analysis job %s as failed", job.id)
+        for job in stalled:
+            if job.id is None:
+                continue
+            await TaskAnalysis.mark_queue_failure(
+                job.id, SERVER_CONFIG.task_queue.retention_days
+            )
+            await app.job_manager.finish_job(job, Status.FAILED, delete_job=False)
+            LOG.info("Marked stalled %s job %s as failed", queue, job.id)
 
     for task in await TaskAnalysis.list_active():
         if task.state == AnalysisState.CANCELLING:

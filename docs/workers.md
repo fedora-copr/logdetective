@@ -6,9 +6,13 @@ in a worker pod.
 Scale analysis capacity by adding worker pods or by setting `task_queue.concurrency`
 in [server/config.yml](../server/config.yml) to control how many jobs each analysis worker runs in parallel.
 
-The `worker` service runs analysis and GitLab thread resolution. The
-`maintenance-worker` service consumes only reconciliation and expiry jobs with
-one reserved worker slot.
+The `worker` service runs analysis. The `maintenance-worker` service
+consumes only reconciliation and expiry jobs with one reserved worker slot.
+The `gitlab-resolution-worker` service consumes the `gitlab-resolution` queue with
+one worker slot. Currently, we only support it on Openshift deployments,
+(no compose) where gitlab traffic is expected.
+Run `python -m logdetective.worker gitlab-resolution` in a separate worker pod
+to activate the thread resolver.
 
 Analysis worker concurrency, polling hints, graceful shutdown, stalled-worker
 detection, and the default 30-day result retention are configured under

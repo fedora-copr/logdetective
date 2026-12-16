@@ -30,7 +30,7 @@ def test_maintenance_worker_starts_without_prompts():
 
 
 @pytest.mark.parametrize("dsn", [None, "https://public@example.com/1"])
-@pytest.mark.parametrize("queue", ["analysis", "maintenance"])
+@pytest.mark.parametrize("queue", ["analysis", "maintenance", "gitlab-resolution"])
 def test_worker_initializes_sentry_before_running_jobs(monkeypatch, dsn, queue):
     """Each worker consumes only its queue and initializes shared Sentry."""
     monkeypatch.setattr(config.SERVER_CONFIG.general, "sentry_dsn", dsn)

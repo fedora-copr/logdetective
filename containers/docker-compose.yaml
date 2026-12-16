@@ -93,6 +93,9 @@ services:
     # Must exceed shutdown_graceful_timeout.
     stop_grace_period: 45s
 
+  # no gitlab-resolution worker config here,
+  # since it is only used on openshift deployment
+
   maintenance-worker:
     image: quay.io/logdetective/server:latest
     build:

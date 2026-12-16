@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 from uuid import uuid4
 
 import pytest
@@ -50,13 +50,17 @@ async def test_reconcile_does_not_expire_suites_by_age(mocker, monkeypatch, stat
 
 
 @pytest.mark.asyncio
-async def test_reconcile_fails_stalled_jobs(mocker, monkeypatch):
+@pytest.mark.parametrize("queue", ["analysis", "gitlab-resolution"])
+async def test_reconcile_fails_stalled_jobs(mocker, monkeypatch, queue):
     """Stalled queue jobs lose publication rights and finish as failed."""
     log = mocker.patch("logdetective.tasks.LOG")
     missing_id = SimpleNamespace(id=None)
     stalled_job = SimpleNamespace(id=37)
+    stalled_by_queue = {queue: [missing_id, stalled_job]}
     manager = _manager(
-        get_stalled_jobs=AsyncMock(return_value=[missing_id, stalled_job])
+        get_stalled_jobs=AsyncMock(
+            side_effect=lambda **kwargs: stalled_by_queue.get(kwargs["queue"], [])
+        )
     )
     monkeypatch.setattr(app, "job_manager", manager)
     mark_queue_failure = mocker.patch.object(
@@ -68,10 +72,10 @@ async def test_reconcile_fails_stalled_jobs(mocker, monkeypatch):
 
     await reconcile_analysis_jobs(123)
 
-    manager.get_stalled_jobs.assert_awaited_once_with(
-        queue="analysis",
-        seconds_since_heartbeat=SERVER_CONFIG.task_queue.stalled_worker_timeout,
-    )
+    assert manager.get_stalled_jobs.await_args_list == [
+        call(queue=name, seconds_since_heartbeat=SERVER_CONFIG.task_queue.stalled_worker_timeout)
+        for name in ("analysis", "gitlab-resolution")
+    ]
     mark_queue_failure.assert_awaited_once_with(
         37, SERVER_CONFIG.task_queue.retention_days
     )
@@ -79,7 +83,7 @@ async def test_reconcile_fails_stalled_jobs(mocker, monkeypatch):
         stalled_job, Status.FAILED, delete_job=False
     )
     log.info.assert_called_once_with(
-        "Marked stalled analysis job %s as failed", 37
+        "Marked stalled %s job %s as failed", queue, 37
     )
 
 
