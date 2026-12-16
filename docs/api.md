@@ -485,6 +485,12 @@ forge URL. For eligible RPM build jobs in merge request pipelines,
 The resolver closes open, resolvable Log Detective discussions on the same MR
 linked to failed jobs created before the passing job's creation.
 If GitLab no longer has the failed job, the resolver leaves its discussion open.
+The resolver retries transient GitLab errors once per discussion.
+If both attempts fail, it leaves that discussion open and continues with the others.
+When an analysis is posted after a newer build has already passed,
+Log Detective checks for that build before leaving the discussion open.
+It retries the lookup once on a timeout or transient GitLab error.
+A later passing build can still close the discussion if the lookup fails twice.
 When Log Detective publishes an analysis for an MR with other analyses, it
 compares the linked GitLab jobs' creation times. It collapses superseded
 analyses with a notice and resolves their open, resolvable discussions. An

@@ -276,6 +276,14 @@ async def test_order_fail_start_pass_post(gitlab_publication):
             id="discussion_missing_on_update",
         ),
         pytest.param("09:00", "forbidden", [("failure", 403)], id="resolution_forbidden"),
+        pytest.param(
+            "09:00", "transient", [("failure", 503), ("failure", 200)],
+            id="resolution_retries_transient_error",
+        ),
+        pytest.param(
+            "09:00", "unavailable", [("failure", 503), ("failure", 503), ("other", 200)],
+            id="resolution_continues_after_retry_exhaustion",
+        ),
     ],
 )
 async def test_order_start_fail_post_pass(
@@ -297,8 +305,12 @@ async def test_order_start_fail_post_pass(
         gitlab.api.replace(responses.PUT, discussion_url, status=404, match=[RESOLVE_MATCH])
     if state == "forbidden":
         gitlab.api.replace(responses.PUT, discussion_url, status=403, match=[RESOLVE_MATCH])
+    if state in ("transient", "unavailable"):
+        gitlab.api.replace(responses.PUT, discussion_url, status=503, match=[RESOLVE_MATCH])
+    if state == "transient":
+        gitlab.api.put(discussion_url, json={"id": "failure"}, match=[RESOLVE_MATCH])
 
-    if state in ("missing-on-fetch", "missing-on-update"):
+    if state in ("missing-on-fetch", "missing-on-update", "unavailable"):
         gitlab.recorded_discussions.extend([
             ("resolved", 102), ("unresolvable", 103), ("other", 104),
         ])
@@ -431,3 +443,22 @@ async def test_order_two_failures(gitlab_publication, events, b_created_at):
     ]
     expected_edits.append((note_url, {"body": superseded_body}, 200))
     assert note_edits == expected_edits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_attempt_expires", [False, True])
+async def test_late_analysis_retries_passing_job_lookup(
+    gitlab_publication, second_attempt_expires,
+):
+    gitlab = gitlab_publication
+    gitlab.report_failure(FAILED_JOB_ID, created_at="11:00")
+    gitlab.create_passing_job(created_at="12:00")
+    await gitlab.report_pass()
+
+    timeouts = [asyncio.timeout(0), asyncio.timeout(0 if second_attempt_expires else 10)]
+    with patch("logdetective.gitlab.asyncio.timeout", side_effect=timeouts) as timeout:
+        await gitlab.publish(FAILED_JOB_ID, "failure")
+
+    assert timeout.call_count == 2
+    expected = [] if second_attempt_expires else [("failure", 200)]
+    gitlab.assert_resolve_requests(*expected)

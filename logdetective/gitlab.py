@@ -12,12 +12,17 @@ import gitlab.v4.objects
 import jinja2
 import aiohttp
 from beeai_framework.backend import ChatModel
+from requests.exceptions import ConnectionError as RequestConnectionError
 from requests.exceptions import RequestException
+from requests.exceptions import Timeout as RequestTimeout
 from tenacity import (
     retry,
+    retry_if_exception,
     retry_if_exception_type,
+    stop_after_attempt,
     stop_before_delay,
     wait_exponential_jitter,
+    wait_fixed,
 )
 
 from logdetective.utils import (
@@ -456,6 +461,46 @@ async def get_open_mr_discussion(
     return discussion
 
 
+def is_transient_gitlab_error(exc: BaseException) -> bool:
+    """Check whether a GitLab request can be retried."""
+    if isinstance(
+        exc, (gitlab.exceptions.GitlabConnectionError, RequestConnectionError, RequestTimeout)
+    ):
+        return True
+    return isinstance(exc, gitlab.exceptions.GitlabError) and exc.response_code in (
+        429, 500, 502, 503, 504,
+    )
+
+
+@retry(
+    retry=retry_if_exception(is_transient_gitlab_error),
+    stop=stop_after_attempt(2),
+    wait=wait_fixed(0.25),
+    reraise=True,
+)
+async def resolve_older_discussion(  # pylint: disable=too-many-arguments
+    project: gitlab.v4.objects.Project,
+    merge_request: gitlab.v4.objects.ProjectMergeRequest,
+    discussion_id: str,
+    failed_job_id: int,
+    passing_job_created_at: datetime,
+    *,
+    deadline: float,
+) -> bool:
+    """Resolve an open discussion for a job older than the passing build."""
+    check_deadline(deadline)
+    discussion = await get_open_mr_discussion(merge_request, discussion_id)
+    if discussion is None:
+        return False
+    failed_job_created_at = await get_gitlab_job_creation_time(project, failed_job_id, deadline)
+    if failed_job_created_at is None or failed_job_created_at >= passing_job_created_at:
+        return False
+    check_deadline(deadline)
+    discussion.resolved = True
+    await run_blocking(discussion.save)
+    return True
+
+
 async def resolve_prior_log_detective_threads(
     gitlab_connection: gitlab.Gitlab,
     forge: Forge,
@@ -482,31 +527,26 @@ async def resolve_prior_log_detective_threads(
     merge_request = await run_blocking(project.mergerequests.get, job.mr_iid)
     for discussion_id, failed_job_id in discussion_jobs:
         try:
-            check_deadline(deadline)
-            discussion = await get_open_mr_discussion(merge_request, discussion_id)
-            if discussion is None:
-                continue
-            failed_job_created_at = await get_gitlab_job_creation_time(
-                project, failed_job_id, deadline
+            resolved = await resolve_older_discussion(
+                project, merge_request, discussion_id, failed_job_id, passing_job_created_at,
+                deadline=deadline,
             )
-            if failed_job_created_at is None or failed_job_created_at >= passing_job_created_at:
-                continue
-            check_deadline(deadline)
-            discussion.resolved = True
-            await run_blocking(discussion.save)
-
-        except (
-            gitlab.exceptions.GitlabGetError,
-            gitlab.exceptions.GitlabUpdateError,
-        ) as exc:
-            if exc.response_code != 404:
+        except (gitlab.exceptions.GitlabError, RequestException) as exc:
+            if isinstance(exc, gitlab.exceptions.GitlabError) and exc.response_code == 404:
+                LOG.info(
+                    "GitLab discussion %s not found in project %s MR !%s. Skipping.",
+                    discussion_id, job.project_name, job.mr_iid,
+                )
+            elif is_transient_gitlab_error(exc):
+                LOG.warning(
+                    "Could not resolve GitLab discussion %s after job %s",
+                    discussion_id, job.id, exc_info=True,
+                )
+            else:
                 raise
-            LOG.info(
-                "GitLab discussion %s not found in project %s MR !%s. Skipping.",
-                discussion_id, job.project_name, job.mr_iid,
-            )
             continue
-        LOG.info("Resolved GitLab discussion %s after job %s", discussion_id, job.id)
+        if resolved:
+            LOG.info("Resolved GitLab discussion %s after job %s", discussion_id, job.id)
 
 
 async def get_gitlab_job_creation_time(
@@ -702,24 +742,33 @@ async def check_artifacts_file_size(
     return size_check.proceed
 
 
+@retry(
+    retry=retry_if_exception_type(TimeoutError) | retry_if_exception(is_transient_gitlab_error),
+    stop=stop_after_attempt(2),
+    wait=wait_fixed(0.25),
+    reraise=True,
+)
 async def find_newer_passing_rpm_job(
     project: gitlab.v4.objects.Project,
     merge_request: gitlab.v4.objects.ProjectMergeRequest,
     failed_job_created_at: datetime,
 ) -> gitlab.v4.objects.ProjectPipelineJob | None:
     """Find a newer successful RPM job anywhere in the merge request's pipeline history."""
-    pipelines = await run_blocking(merge_request.pipelines.list, iterator=True)
-    while (pipeline := await run_blocking(next, pipelines, None)):
-        pipeline_project = project.manager.get(pipeline.project_id, lazy=True)
-        pipeline_with_jobs = pipeline_project.pipelines.get(pipeline.id, lazy=True)
-        jobs = await run_blocking(
-            pipeline_with_jobs.jobs.list, iterator=True, scope=["success"], include_retried=True,
-        )
-        while (candidate := await run_blocking(next, jobs, None)):
-            if re.fullmatch(r"^build.*rpm$", candidate.name):
-                if datetime.fromisoformat(candidate.created_at) > failed_job_created_at:
-                    return candidate
-    return None
+    async with asyncio.timeout(10):
+        pipelines = await run_blocking(merge_request.pipelines.list, iterator=True)
+        while (pipeline := await run_blocking(next, pipelines, None)):
+            pipeline_project = project.manager.get(pipeline.project_id, lazy=True)
+            pipeline_with_jobs = pipeline_project.pipelines.get(pipeline.id, lazy=True)
+            jobs = await run_blocking(
+                pipeline_with_jobs.jobs.list,
+                iterator=True,
+                scope=["success"],
+                include_retried=True,
+            )
+            while (candidate := await run_blocking(next, jobs, None)):
+                if re.fullmatch(r"^build.*rpm$", candidate.name):
+                    if datetime.fromisoformat(candidate.created_at) > failed_job_created_at:
+                        return candidate
 
 
 # pylint: disable=too-many-arguments disable=too-many-positional-arguments
@@ -794,10 +843,9 @@ async def comment_on_mr(
 
     # If there is already a newer passing build job, resolve the posted comment.
     try:
-        async with asyncio.timeout(10):
-            passing_job = await find_newer_passing_rpm_job(
-                project, merge_request, datetime.fromisoformat(job.created_at),
-            )
+        passing_job = await find_newer_passing_rpm_job(
+            project, merge_request, datetime.fromisoformat(job.created_at),
+        )
         if passing_job:
             open_discussion = await get_open_mr_discussion(merge_request, str(discussion.id))
             if open_discussion:
@@ -818,7 +866,6 @@ async def comment_on_mr(
             "Timed out looking for a newer passing RPM job for job %s",
             create_job_context(job),
         )
-        return
 
 
 async def suppress_older_comments(
