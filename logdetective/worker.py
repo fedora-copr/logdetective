@@ -2,9 +2,49 @@
 
 from argparse import ArgumentParser
 
-from logdetective.config import SERVER_CONFIG
+from gitlab import Gitlab
+from gitlab.exceptions import GitlabError
+from requests.exceptions import RequestException
+
+from logdetective.config import LOG, SERVER_CONFIG
 from logdetective.tasks import app
 from logdetective.utils import init_sentry
+
+
+def check_gitlab_connections() -> None:
+    """Require an authenticated GitLab API response from at least one instance."""
+    instances = SERVER_CONFIG.gitlab.instances.values()
+    if not instances:
+        LOG.error("GitLab resolution requires at least one configured GitLab instance")
+        raise SystemExit(1)
+
+    failed_count = 0
+    for instance in instances:
+        try:
+            with Gitlab(
+                url=instance.url,
+                private_token=instance.api_token,
+                timeout=instance.timeout,
+            ) as connection:
+                user = connection.http_get("/user", max_retries=0)
+        except (GitlabError, RequestException) as exc:
+            LOG.warning(
+                "GitLab startup check failed for %s (%s, HTTP status %s)",
+                instance.name, type(exc).__name__, getattr(exc, "response_code", None),
+            )
+            failed_count += 1
+            continue
+
+        if not isinstance(user, dict) or user.get("id") is None:
+            LOG.warning(
+                "GitLab instance %s returned an invalid response to GET /user",
+                instance.name
+            )
+            failed_count += 1
+
+    if len(instances) == failed_count:
+        LOG.error("No working GitLab instance")
+        raise SystemExit(1)
 
 
 def main(queue: str) -> None:
@@ -20,6 +60,8 @@ def main(queue: str) -> None:
         operation, the call blocks while jobs are consumed.
     """
     init_sentry()
+    if queue == "gitlab-resolution":
+        check_gitlab_connections()
     app.run_worker(
         queues=[queue],
         concurrency=(SERVER_CONFIG.task_queue.concurrency if queue == "analysis" else 1),
