@@ -10,7 +10,6 @@ from sqlalchemy import (
     String,
     ForeignKey,
     UniqueConstraint,
-    desc,
     select,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -146,6 +145,28 @@ class GitlabMergeRequestJobs(Base):
             return mr
 
     @classmethod
+    async def get_discussions_for_mr(
+        cls,
+        forge: Forge,
+        project_id: int,
+        mr_iid: int,
+    ) -> list[tuple[str, int]]:
+        """Return recorded discussion IDs and their corresponding job IDs."""
+        query = (
+            select(Comments.comment_id, cls.job_id)
+            .select_from(cls)
+            .join(cls.comment)
+            .where(
+                cls.forge == forge,
+                cls.project_id == project_id,
+                cls.mr_iid == mr_iid,
+            )
+        )
+        async with transaction(commit=False) as session:
+            result = await session.execute(query)
+            return [(row.comment_id, row.job_id) for row in result]
+
+    @classmethod
     async def get_or_create(
         cls,
         forge: Forge,
@@ -253,35 +274,3 @@ class Comments(Base):
             session.add(comment)
             await session.flush()
             return comment.id
-
-    @classmethod
-    async def get_latest_comment(
-        cls,
-        forge: Forge,
-        project_id: int,
-        mr_iid: int,
-    ) -> Optional["Comments"]:
-        """Search for the latest comment in the merge request.
-
-        Args:
-          forge: forge name
-          project_id: forge project id
-          mr_iid: merge request forge iid
-        """
-        query = (
-            select(cls)
-            .join(
-                GitlabMergeRequestJobs,
-                cls.merge_request_job_id == GitlabMergeRequestJobs.id,
-            )
-            .filter(
-                GitlabMergeRequestJobs.forge == forge,
-                GitlabMergeRequestJobs.project_id == project_id,
-                GitlabMergeRequestJobs.mr_iid == mr_iid,
-            )
-            .order_by(desc(cls.created_at))
-        )
-        async with transaction(commit=False) as session:
-            query_result = await session.execute(query)
-            comment = query_result.scalars().first()
-            return comment

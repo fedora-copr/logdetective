@@ -254,6 +254,9 @@ async def mock_job_hook():
                 content_type="application/json",
                 status=200,
             )
+            sync_rsps.get(
+                "https://gitlab.com/api/v4/projects/678/merge_requests/99/pipelines", json=[],
+            )
             sync_rsps.add(
                 method=responses.POST,
                 url="https://gitlab.com/api/v4/projects/678/merge_requests/99/discussions",
